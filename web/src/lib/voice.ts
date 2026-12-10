@@ -612,7 +612,16 @@ function stopSpeakingDetection() {
 	}
 }
 
+// Call signalling is for the call this tab joined. The server sends it to every
+// connection a user has, so a second tab or device, or a tab that has already
+// left, also sees offers and candidates that are not its own. Acting on one
+// would open the microphone and answer a call this tab is not in.
+function isForThisTabsCall(data: Record<string, unknown>): boolean {
+	return currentChannelId !== null && data.channel_id === currentChannelId;
+}
+
 async function handleOffer(ws: WebSocket, data: Record<string, unknown>) {
+	if (!isForThisTabsCall(data)) return;
 	try {
 		const isRenegotiation = pc !== null && pc.connectionState !== 'closed';
 		console.log('[voice] handleOffer:', isRenegotiation ? 'renegotiation' : 'initial', 'pc state:', pc?.connectionState ?? 'null');
@@ -805,6 +814,7 @@ async function handleOffer(ws: WebSocket, data: Record<string, unknown>) {
 }
 
 function handleIceCandidate(data: Record<string, unknown>) {
+	if (!isForThisTabsCall(data)) return;
 	if (pc && data.candidate) {
 		pc.addIceCandidate(new RTCIceCandidate(data.candidate as RTCIceCandidateInit)).catch(e => {
 			console.error('Failed to add ICE candidate:', e);
