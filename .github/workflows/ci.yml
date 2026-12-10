@@ -73,12 +73,17 @@ jobs:
         env:
           DATABASE_URL: postgres://discard:discard@127.0.0.1:5432/discard?sslmode=disable
           DISCARD_DEV: "true"
-          TURN_PUBLIC_IP: 127.0.0.1
           TURN_SECRET: ci-turn-secret
         run: |
+          # A browser will not use a TURN server on a loopback address, and the
+          # server offers TURN at the host a request came in on. So the dev
+          # frontend reaches the server, and TURN relays, on the machine's own
+          # network address.
+          host_ip="$(hostname -I | awk '{print $1}')"
+          export TURN_PUBLIC_IP="$host_ip"
           go run ./cmd/discard > "$RUNNER_TEMP/discard.log" 2>&1 &
           cd web
-          npm run dev -- --host 127.0.0.1 > "$RUNNER_TEMP/vite.log" 2>&1 &
+          API_TARGET="http://${host_ip}:4000" npm run dev -- --host 127.0.0.1 > "$RUNNER_TEMP/vite.log" 2>&1 &
           for attempt in {1..60}; do
             if curl --fail --insecure --silent https://127.0.0.1:5173/api/me?dev_user=0 > /dev/null; then
               exit 0

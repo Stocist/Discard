@@ -29,12 +29,15 @@ async function openServer(context: BrowserContext, devUser: number, serverId: st
 	return page;
 }
 
-async function joinVoice(page: Page) {
+// Joins the voice channel and waits for the share button to say what it should:
+// "Share Screen" normally, "Someone is sharing" for a person who joins while a
+// share is running.
+async function joinVoice(page: Page, shareButton = 'Share Screen') {
 	const voiceButton = page.locator('button.voice-channel', { hasText: 'Screen Test' });
 	await expect(voiceButton).toBeVisible();
 	await voiceButton.click();
 	await expect(page.locator('.voice-panel')).toBeVisible();
-	await expect(page.locator('button.voice-btn[title="Share Screen"]')).toBeVisible();
+	await expect(page.locator(`button.voice-btn[title="${shareButton}"]`)).toBeVisible({ timeout: 15_000 });
 }
 
 // Frames decoded so far by the screen share viewer, or -1 when no viewer is shown.
@@ -89,7 +92,7 @@ test('screen sharing works a second time, for late joiners, and from a different
 	// Someone who joins while the share is running sees it too.
 	const thirdContext = await voiceContext(browser);
 	const third = await openServer(thirdContext, 2, server.id);
-	await joinVoice(third);
+	await joinVoice(third, 'Someone is sharing');
 	await expectToSeeScreen(third, 'third user (joined during the share)');
 
 	// A different person shares next; everyone else sees that person's screen.

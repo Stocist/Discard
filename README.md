@@ -60,7 +60,9 @@ npx playwright install chromium
 npm run test:e2e
 ```
 
-The browser suite verifies bidirectional audio over both direct ICE and forced TURN relay connections.
+The browser suite verifies bidirectional audio over both direct ICE and forced TURN relay connections, screen sharing, chat reconnection, and that a second tab stays out of a call.
+
+A browser will not use a TURN server on a loopback address, and the backend offers TURN at the host a request came in on. For the TURN test to pass, start Vite with `API_TARGET` set to the machine's own network address instead of `localhost`, for example `API_TARGET=http://192.0.2.10:4000 npm run dev -- --host 127.0.0.1`. CI does the same.
 
 ## Docker Compose
 
