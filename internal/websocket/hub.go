@@ -92,7 +92,6 @@ func (h *Hub) Run() {
 		select {
 		case client := <-h.register:
 			h.mu.Lock()
-			client.hub = h
 			h.allClients[client] = struct{}{}
 			h.mu.Unlock()
 			if h.presence.SetOnline(client.UserID, client) {
@@ -110,12 +109,16 @@ func (h *Hub) Run() {
 
 		case req := <-h.subscribe:
 			h.mu.Lock()
-			subs, ok := h.channels[req.channelID]
-			if !ok {
-				subs = make(map[*Client]struct{})
-				h.channels[req.channelID] = subs
+			// Ignore clients that are no longer registered: their send channel
+			// is closed, so the next broadcast to this channel would panic.
+			if _, registered := h.allClients[req.client]; registered {
+				subs, ok := h.channels[req.channelID]
+				if !ok {
+					subs = make(map[*Client]struct{})
+					h.channels[req.channelID] = subs
+				}
+				subs[req.client] = struct{}{}
 			}
-			subs[req.client] = struct{}{}
 			h.mu.Unlock()
 
 		case req := <-h.unsubscribe:
@@ -168,6 +171,10 @@ func (h *Hub) BroadcastToChannel(channelID uuid.UUID, data []byte) {
 
 // Register adds a client to the hub.
 func (h *Hub) Register(client *Client) {
+	// Attach the hub here, before the hub loop or the connection's pumps can
+	// see the client. Setting it from the hub loop raced with the ReadPump,
+	// which starts as soon as this returns and dereferences client.hub.
+	client.hub = h
 	h.register <- client
 }
 

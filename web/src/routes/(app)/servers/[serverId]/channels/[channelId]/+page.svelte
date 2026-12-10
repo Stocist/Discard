@@ -2,7 +2,7 @@
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
 	import { getServer, listChannels, listMembers, fetchMe, getUnreadCounts, markChannelRead } from '$lib/api';
-	import { subscribeUnread, subscribeMemberJoined, createWSConnection } from '$lib/ws';
+	import { subscribeUnread, subscribeMemberJoined, keepWSConnection } from '$lib/ws';
 	import { leaveVoice, getVoiceChannelId, getScreenShareChannelId, subscribeScreenShare, getRemoteScreenStream } from '$lib/voice';
 	import type { Channel, Server, ServerMember, User } from '$lib/types';
 	import ChannelSidebar from '$lib/components/ChannelSidebar.svelte';
@@ -22,16 +22,20 @@
 	let showMembers = $state(true);
 	let sharedWs = $state<WebSocket | undefined>(undefined);
 
-	// Shared WebSocket for voice and sidebar features
+	// Shared WebSocket for voice and sidebar features. It is replaced by a new
+	// connection whenever it drops, and everything that takes `ws` follows.
 	$effect(() => {
-		const conn = createWSConnection();
-		sharedWs = conn;
+		let conn: WebSocket | undefined;
+		const stop = keepWSConnection((next) => {
+			conn = next;
+			sharedWs = next;
+		});
 		return () => {
-			if (getVoiceChannelId() && conn.readyState === WebSocket.OPEN) {
+			if (conn && getVoiceChannelId() && conn.readyState === WebSocket.OPEN) {
 				leaveVoice(conn);
 			}
 			sharedWs = undefined;
-			conn.close();
+			stop();
 		};
 	});
 

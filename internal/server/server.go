@@ -118,8 +118,17 @@ func (s *Server) SetupRoutes() {
 	a("PUT /api/channels/{id}/read", s.handleMarkRead)
 	a("GET /api/servers/{id}/unread", s.handleUnreadCounts)
 
-	// Uploads — static file server
-	s.router.Handle("GET /uploads/", http.StripPrefix("/uploads/", http.FileServer(http.Dir(s.uploadDir))))
+	// Uploads — static file server. Directory paths are refused: file names
+	// are random IDs and this route is not behind auth, so a listing would let
+	// any visitor enumerate and download every attachment.
+	uploads := http.StripPrefix("/uploads/", http.FileServer(http.Dir(s.uploadDir)))
+	s.router.HandleFunc("GET /uploads/", func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/") {
+			http.NotFound(w, r)
+			return
+		}
+		uploads.ServeHTTP(w, r)
+	})
 
 	// TURN
 	a("GET /api/turn/credentials", s.handleTurnCredentials)

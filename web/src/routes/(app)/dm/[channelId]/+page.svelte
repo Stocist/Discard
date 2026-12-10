@@ -2,7 +2,7 @@
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
 	import { getDM } from '$lib/api';
-	import { createWSConnection } from '$lib/ws';
+	import { keepWSConnection } from '$lib/ws';
 	import { captureBlockStateRevisions, isBlockedEither, primeConversationBlockState, subscribeBlockState as subscribeBlocks } from '$lib/blocks';
 	import type { DMChannelView } from '$lib/types';
 	import ChatView from '$lib/components/ChatView.svelte';
@@ -13,11 +13,10 @@
 	let blockStateTick = $state(0);
 
 	$effect(() => {
-		const conn = createWSConnection();
-		sharedWs = conn;
+		const stop = keepWSConnection((next) => { sharedWs = next; });
 		return () => {
 			sharedWs = undefined;
-			conn.close();
+			stop();
 		};
 	});
 

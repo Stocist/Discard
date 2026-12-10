@@ -260,11 +260,10 @@ func (c *Client) sendError(message string) {
 		log.Printf("ws marshal error: %v", err)
 		return
 	}
-	select {
-	case c.send <- out:
-	default:
-		log.Printf("ws send buffer full, dropping error message")
-	}
+	// Go through the hub rather than writing to c.send directly: the hub
+	// closes c.send when it unregisters the client, and this ReadPump may
+	// still be handling a frame at that moment. A direct send would panic.
+	c.hub.SendToClient(c, out)
 }
 
 func (c *Client) handlePresenceRequest() {
@@ -292,6 +291,21 @@ func (c *Client) handleVoiceJoin(msg incomingMessage) {
 	if err != nil {
 		c.sendError("invalid channel_id")
 		return
+	}
+	// Same access rule as subscribing to a text channel: without it any
+	// signed-in user could join (and listen to) a voice channel of a server
+	// they are not a member of.
+	if c.CheckMembership != nil {
+		ok, err := c.CheckMembership(context.Background(), c.UserID, channelID)
+		if err != nil {
+			log.Printf("ws membership check error: %v", err)
+			c.sendError("failed to verify channel membership")
+			return
+		}
+		if !ok {
+			c.sendError("not a member of this channel")
+			return
+		}
 	}
 	sdp, mids, err := c.OnVoice.Join(channelID, c.UserID, c.Username, c.AvatarPath)
 	if err != nil {

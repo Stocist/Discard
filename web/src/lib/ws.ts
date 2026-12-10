@@ -147,6 +147,48 @@ export function createWSConnection(opts?: { handleVoice?: boolean }): WebSocket 
 	return ws;
 }
 
+const RECONNECT_MIN_DELAY_MS = 1000;
+const RECONNECT_MAX_DELAY_MS = 30_000;
+
+/**
+ * Opens the shared WebSocket and keeps one open. When the connection drops
+ * (server restart, network change, laptop sleep) a new one is opened after a
+ * short, growing delay and handed to `onConnection` again, so the page can
+ * resubscribe on it. Without this a dropped socket was never replaced and the
+ * page silently stopped receiving and sending. Returns a function that stops
+ * reconnecting and closes the current socket.
+ */
+export function keepWSConnection(
+	onConnection: (ws: WebSocket) => void,
+	opts?: { handleVoice?: boolean }
+): () => void {
+	let stopped = false;
+	let current: WebSocket | undefined;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	let delay = RECONNECT_MIN_DELAY_MS;
+
+	function connect() {
+		const ws = createWSConnection(opts);
+		current = ws;
+		ws.addEventListener('open', () => {
+			delay = RECONNECT_MIN_DELAY_MS;
+		});
+		ws.addEventListener('close', () => {
+			if (stopped || current !== ws) return;
+			timer = setTimeout(connect, delay);
+			delay = Math.min(delay * 2, RECONNECT_MAX_DELAY_MS);
+		});
+		onConnection(ws);
+	}
+	connect();
+
+	return () => {
+		stopped = true;
+		clearTimeout(timer);
+		current?.close();
+	};
+}
+
 export function subscribe(ws: WebSocket, channelId: string) {
 	ws.send(JSON.stringify({ type: 'subscribe', channel_id: channelId }));
 }

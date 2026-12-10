@@ -80,24 +80,24 @@ else
     ok "Node.js installed: $(node --version)"
 fi
 
-if [[ "$(npm --version)" != "11.17.0" ]]; then
-    info "Installing npm 11.17.0..."
-    npm install --global npm@11.17.0 --silent
+if [[ "$(npm --version)" != "11.21.3" ]]; then
+    info "Installing npm 11.21.3..."
+    npm install --global npm@11.21.3 --silent
 fi
 ok "npm installed: $(npm --version)"
 
 # ─── Go ──────────────────────────────────────────────────────────────────────
 
-GO_VERSION="1.27.0"
+GO_VERSION="1.27.5"
 
 case "$(dpkg --print-architecture)" in
     amd64)
         GO_ARCH="amd64"
-        GO_SHA256="675c26c449cbb18fc24b74650de1eabbae6e16f64326fd85a283fb3b58280685"
+        GO_SHA256="174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91"
         ;;
     arm64)
         GO_ARCH="arm64"
-        GO_SHA256="51798d2c42d0e1c6ed7fd9f48728b4193abac9e8aad6dbac2fe96a81f5909bda"
+        GO_SHA256="6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb"
         ;;
     *)
         fail "Unsupported architecture for Go: $(dpkg --print-architecture)"

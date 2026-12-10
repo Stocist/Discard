@@ -12,6 +12,15 @@ func testClient(userID uuid.UUID) *Client {
 	return &Client{UserID: userID, send: make(chan []byte, 8)}
 }
 
+// connectedTestClient returns a client that is registered with its own hub,
+// the way a live connection is, so hub-mediated sends reach its send buffer.
+func connectedTestClient(userID uuid.UUID) *Client {
+	client := testClient(userID)
+	client.hub = NewHub()
+	client.hub.allClients[client] = struct{}{}
+	return client
+}
+
 func TestOnlineUserIDsForFiltersBlockedUsers(t *testing.T) {
 	hub := NewHub()
 	viewerID := uuid.New()
@@ -70,5 +79,56 @@ func assertBlockEvents(t *testing.T, events <-chan []byte, otherID uuid.UUID, bl
 	}
 	if presence.Type != "presence_update" || presence.UserID != otherID.String() || presence.Status != "offline" {
 		t.Fatalf("unexpected presence update: %+v", presence)
+	}
+}
+
+// A client can be unregistered (for example evicted as a slow consumer) while
+// its ReadPump is still draining frames. Its send channel is closed by then, so
+// anything the ReadPump does afterwards must not write to it: a send on a
+// closed channel panics and takes the whole server down.
+func TestSendErrorAfterUnregisterDoesNotPanic(t *testing.T) {
+	hub := NewHub()
+	go hub.Run()
+	client := testClient(uuid.New())
+	hub.Register(client)
+	hub.UnsubscribeAll(client)
+
+	client.sendError("invalid channel_id")
+}
+
+func TestSubscribeAfterUnregisterIsIgnored(t *testing.T) {
+	hub := NewHub()
+	go hub.Run()
+	client := testClient(uuid.New())
+	channelID := uuid.New()
+	hub.Register(client)
+	hub.UnsubscribeAll(client)
+
+	hub.Subscribe(client, channelID)
+	// The hub handles requests one at a time, so once this second request has
+	// been accepted the subscribe above has been fully processed.
+	hub.Unsubscribe(testClient(uuid.New()), uuid.New())
+
+	hub.mu.RLock()
+	_, subscribed := hub.channels[channelID][client]
+	hub.mu.RUnlock()
+	if subscribed {
+		t.Fatal("an unregistered client (closed send channel) was subscribed; the next broadcast to this channel would panic")
+	}
+}
+
+// The connection's ReadPump starts as soon as Register returns and uses
+// client.hub for every frame it handles, so the hub must be attached by then.
+// If it is attached later, from the hub loop, a frame that arrives first hits
+// a nil hub and crashes the server.
+func TestRegisterAttachesHubBeforeReturning(t *testing.T) {
+	hub := NewHub()
+	go hub.Run()
+	client := testClient(uuid.New())
+
+	hub.Register(client)
+
+	if client.hub != hub {
+		t.Fatal("client.hub is not set when Register returns")
 	}
 }

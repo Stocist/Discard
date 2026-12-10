@@ -5,7 +5,7 @@
 	let { channelId, channelName, onSend, disabled = false, isDM = false }: {
 		channelId: string;
 		channelName: string;
-		onSend: (content: string) => void;
+		onSend: (content: string) => boolean;
 		disabled?: boolean;
 		isDM?: boolean;
 	} = $props();
@@ -51,8 +51,8 @@
 		} else {
 			// Text-only: send via WebSocket for lower latency.
 			if (!trimmed) return;
-			onSend(trimmed);
-			content = '';
+			// Keep the text if it could not be sent (connection is down).
+			if (onSend(trimmed)) content = '';
 		}
 	}
 

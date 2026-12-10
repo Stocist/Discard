@@ -5,6 +5,7 @@ import (
 	"log"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -53,9 +54,12 @@ type participant struct {
 	cameraRecvTransceiver      *webrtc.RTPTransceiver
 	screenVideoRecvTransceiver *webrtc.RTPTransceiver
 	screenAudioRecvTransceiver *webrtc.RTPTransceiver
-	renego                     sync.Mutex // serializes renegotiation per participant
-	needsRenegotiation         bool       // set when renegotiation was deferred
-	pendingNewUser             uuid.UUID  // user whose tracks need adding on deferred renego
+	renego                     sync.Mutex  // serializes renegotiation per participant
+	needsRenegotiation         atomic.Bool // set when renegotiation was deferred
+	// When this participant's browser was last asked for a keyframe (Unix
+	// nanoseconds), per video stream. See requestKeyframeFrom.
+	lastCameraKeyframeRequest atomic.Int64
+	lastScreenKeyframeRequest atomic.Int64
 }
 
 // VoiceSession manages a single voice channel's WebRTC connections.
@@ -302,12 +306,9 @@ func (s *VoiceSession) AddParticipant(userID uuid.UUID, username, avatarPath str
 		switch state {
 		case webrtc.PeerConnectionStateConnected:
 			// If renegotiation was deferred waiting for ICE to connect, run it now
-			if p.needsRenegotiation {
-				p.needsRenegotiation = false
-				newUser := p.pendingNewUser
-				p.pendingNewUser = uuid.Nil
-				log.Printf("voice: user %s now connected, running deferred renegotiate (newUser=%s)", userID, newUser)
-				go s.renegotiate(userID, p, newUser)
+			if p.needsRenegotiation.CompareAndSwap(true, false) {
+				log.Printf("voice: user %s now connected, running deferred renegotiate", userID)
+				go s.renegotiate(userID, p, uuid.Nil)
 			}
 		case webrtc.PeerConnectionStateFailed:
 			log.Printf("voice: user %s PC FAILED, removing participant", userID)
@@ -448,6 +449,7 @@ func (s *VoiceSession) addOutputTracksForUser(viewer *participant, sourceID uuid
 		return err
 	}
 	viewer.cameraVideoTracks[sourceID] = camTrack
+	go s.relayKeyframeRequests(camTr.Sender(), sourceID, false)
 
 	// Screen video
 	svTrack, err := webrtc.NewTrackLocalStaticRTP(
@@ -468,6 +470,7 @@ func (s *VoiceSession) addOutputTracksForUser(viewer *participant, sourceID uuid
 		return err
 	}
 	viewer.screenVideoTracks[sourceID] = svTrack
+	go s.relayKeyframeRequests(svTr.Sender(), sourceID, true)
 
 	// Screen audio
 	saTrack, err := webrtc.NewTrackLocalStaticRTP(
@@ -565,11 +568,8 @@ func (s *VoiceSession) HandleAnswer(userID uuid.UUID, sdpRaw json.RawMessage) er
 	}
 
 	// If renegotiation was deferred, retry now that signaling is stable.
-	if p.needsRenegotiation {
-		p.needsRenegotiation = false
-		newUser := p.pendingNewUser
-		p.pendingNewUser = uuid.Nil
-		go s.renegotiate(userID, p, newUser)
+	if p.needsRenegotiation.CompareAndSwap(true, false) {
+		go s.renegotiate(userID, p, uuid.Nil)
 	}
 	return nil
 }
@@ -649,9 +649,11 @@ func removeAndCleanTrack(viewer *participant, tracks map[uuid.UUID]*webrtc.Track
 }
 
 // renegotiate creates a new offer and sends it to the participant.
-// newUserID is the user who just joined (output tracks for them will be added
-// to this participant's PC before creating the offer). Use uuid.Nil if this
-// renegotiation is for a removal (no tracks to add).
+// Before creating the offer it adds output tracks for every participant this
+// PC does not carry yet. newUserID names the user whose join triggered the
+// call (uuid.Nil for a removal or a deferred retry) and is only logged: a
+// deferred renegotiation can stand for several joins, so the set of tracks to
+// add is always worked out from the session's current participants.
 // Must NOT be called while holding s.mu — ICE gathering needs the lock free.
 // Uses per-participant mutex to prevent concurrent renegotiation race conditions.
 func (s *VoiceSession) renegotiate(userID uuid.UUID, p *participant, newUserID uuid.UUID) {
@@ -660,8 +662,7 @@ func (s *VoiceSession) renegotiate(userID uuid.UUID, p *participant, newUserID u
 
 	// Defer if signaling isn't stable (pending offer/answer exchange)
 	if p.PC.SignalingState() != webrtc.SignalingStateStable {
-		p.needsRenegotiation = true
-		p.pendingNewUser = newUserID
+		p.needsRenegotiation.Store(true)
 		log.Printf("voice: deferring renegotiate for %s, signaling state=%s", userID, p.PC.SignalingState())
 		return
 	}
@@ -670,28 +671,36 @@ func (s *VoiceSession) renegotiate(userID uuid.UUID, p *participant, newUserID u
 	// and kill the in-progress connection attempt.
 	pcState := p.PC.ConnectionState()
 	if pcState != webrtc.PeerConnectionStateConnected {
-		p.needsRenegotiation = true
-		p.pendingNewUser = newUserID
+		p.needsRenegotiation.Store(true)
 		log.Printf("voice: deferring renegotiate for %s, PC state=%s (waiting for connected)", userID, pcState)
 		return
 	}
 
 	log.Printf("voice: renegotiate START for %s, PC state=%s, signaling=%s, newUser=%s", userID, p.PC.ConnectionState(), p.PC.SignalingState(), newUserID)
 
-	// Add output tracks for the new user on this participant's PC
-	// (we couldn't do this during AddParticipant because the PC wasn't in stable state)
-	if newUserID != uuid.Nil {
-		if _, already := p.outputTracks[newUserID]; !already {
-			s.mu.Lock()
-			err := s.addOutputTracksForUser(p, newUserID)
-			s.mu.Unlock()
-			if err != nil {
-				log.Printf("voice: renegotiate add tracks error for %s: %v", userID, err)
-				return
-			}
-			log.Printf("voice: renegotiate added output tracks for %s on %s's PC", newUserID, userID)
-		}
+	// Add output tracks on this participant's PC for everyone it is missing
+	// (we couldn't do this during AddParticipant because the PC wasn't in stable state).
+	s.mu.Lock()
+	if s.participants[userID] != p {
+		// Removed (or replaced by a rejoin) while this call was waiting.
+		s.mu.Unlock()
+		return
 	}
+	for otherID := range s.participants {
+		if otherID == userID {
+			continue
+		}
+		if _, already := p.outputTracks[otherID]; already {
+			continue
+		}
+		if err := s.addOutputTracksForUser(p, otherID); err != nil {
+			s.mu.Unlock()
+			log.Printf("voice: renegotiate add tracks error for %s: %v", userID, err)
+			return
+		}
+		log.Printf("voice: renegotiate added output tracks for %s on %s's PC", otherID, userID)
+	}
+	s.mu.Unlock()
 
 	log.Printf("voice: renegotiate creating offer for %s, PC state=%s, senders=%d, receivers=%d",
 		userID, p.PC.ConnectionState(), len(p.PC.GetSenders()), len(p.PC.GetReceivers()))
@@ -865,6 +874,69 @@ func requestKeyframe(pc *webrtc.PeerConnection, remote *webrtc.TrackRemote) {
 	}); err != nil {
 		log.Printf("voice: PLI send error: %v", err)
 	}
+}
+
+// keyframeRequestGap is the least time between two keyframe requests sent to
+// one participant for one video stream. Several viewers asking at once, or one
+// viewer asking again and again, cost the sender a single keyframe.
+const keyframeRequestGap = 500 * time.Millisecond
+
+// relayKeyframeRequests reads the RTCP a viewer sends back about one of its
+// output video tracks and passes requests for a keyframe on to the participant
+// the video comes from. Without this, someone who joins while a camera or a
+// screen share is already running never receives a frame they can start
+// decoding from, and someone who loses packets stays frozen: the only
+// keyframe was the one requested when the stream started.
+// Returns when the sender is stopped (track removed or PeerConnection closed).
+func (s *VoiceSession) relayKeyframeRequests(sender *webrtc.RTPSender, sourceID uuid.UUID, screen bool) {
+	for {
+		packets, _, err := sender.ReadRTCP()
+		if err != nil {
+			return
+		}
+		for _, packet := range packets {
+			switch packet.(type) {
+			case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest:
+				s.requestKeyframeFrom(sourceID, screen)
+			}
+		}
+	}
+}
+
+// requestKeyframeFrom asks a participant's browser for a new keyframe on its
+// camera or screen video, at most once per keyframeRequestGap.
+func (s *VoiceSession) requestKeyframeFrom(sourceID uuid.UUID, screen bool) {
+	s.mu.RLock()
+	src, ok := s.participants[sourceID]
+	var transceiver *webrtc.RTPTransceiver
+	if ok {
+		transceiver = src.cameraRecvTransceiver
+		if screen {
+			transceiver = src.screenVideoRecvTransceiver
+		}
+	}
+	s.mu.RUnlock()
+	if transceiver == nil {
+		return
+	}
+	receiver := transceiver.Receiver()
+	if receiver == nil {
+		return
+	}
+	track := receiver.Track()
+	if track == nil {
+		return // nothing has been received on this stream yet
+	}
+	last := &src.lastCameraKeyframeRequest
+	if screen {
+		last = &src.lastScreenKeyframeRequest
+	}
+	now := time.Now().UnixNano()
+	previous := last.Load()
+	if now-previous < int64(keyframeRequestGap) || !last.CompareAndSwap(previous, now) {
+		return
+	}
+	requestKeyframe(src.PC, track)
 }
 
 // forwardCameraTrack reads RTP from a camera video remote track and writes

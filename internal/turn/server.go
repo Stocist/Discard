@@ -12,7 +12,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/pion/turn/v4"
+	"github.com/pion/turn/v5"
 )
 
 const defaultPort = 3478
@@ -61,15 +61,15 @@ func Start(realm string) (*turn.Server, string, error) {
 
 	s, err := turn.NewServer(turn.ServerConfig{
 		Realm: realm,
-		AuthHandler: func(username, realm string, srcAddr net.Addr) ([]byte, bool) {
+		AuthHandler: func(ra *turn.RequestAttributes) (string, []byte, bool) {
 			// Ephemeral (coturn REST-style) credentials: the client's password
 			// is base64(HMAC-SHA1(secret, username)). The browser authenticates
 			// with the long-term-credential mechanism, so pion/turn needs the
 			// integrity key MD5(username:realm:password) — NOT the raw HMAC.
 			mac := hmac.New(sha1.New, []byte(secret))
-			mac.Write([]byte(username))
+			mac.Write([]byte(ra.Username))
 			password := base64.StdEncoding.EncodeToString(mac.Sum(nil))
-			return turn.GenerateAuthKey(username, realm, password), true
+			return ra.Username, turn.GenerateAuthKey(ra.Username, ra.Realm, password), true
 		},
 		PacketConnConfigs: []turn.PacketConnConfig{
 			{PacketConn: udpListener, RelayAddressGenerator: relayGen},

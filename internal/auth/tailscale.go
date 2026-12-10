@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Stocist/discard/internal/models"
 	"github.com/google/uuid"
@@ -31,6 +32,22 @@ type tailscaleWhoisResponse struct {
 		DisplayName   string `json:"DisplayName"`
 		ProfilePicURL string `json:"ProfilePicURL"`
 	} `json:"UserProfile"`
+}
+
+// Column widths of the users table (001_initial_schema.sql). PostgreSQL rejects
+// longer values outright, so profile data from Tailscale is fitted to them.
+const (
+	maxUsernameLen    = 32
+	maxDisplayNameLen = 64
+	maxAvatarPathLen  = 512
+)
+
+// truncateRunes shortens s to at most max characters without splitting one.
+func truncateRunes(s string, max int) string {
+	if utf8.RuneCountInString(s) <= max {
+		return s
+	}
+	return strings.TrimSpace(string([]rune(s)[:max]))
 }
 
 // devUserIDs maps dev user numbers to fixed UUIDs for multi-user testing.
@@ -106,7 +123,7 @@ func devUser(ctx context.Context, repo UserRepo, r *http.Request) (*models.User,
 			idx = int(n)
 			// Set cookie so subsequent requests (WS, API) use the same user
 		}
-	} else if c, err := r.Cookie("dev_user"); err == nil {
+	} else if c, err := r.Cookie("dev_user"); err == nil && c.Value != "" {
 		if n := c.Value[0] - '0'; n >= 0 && n < byte(len(devUserIDs)) {
 			idx = int(n)
 		}
@@ -191,8 +208,12 @@ func tailscaleAuth(ctx context.Context, repo UserRepo, client *http.Client, r *h
 	// When behind tailscale serve, RemoteAddr is 127.0.0.1 and the real
 	// Tailscale IP is in X-Forwarded-For. Use that first to avoid a slow
 	// failed whois on loopback.
+	//
+	// The header is only trusted when the connection itself comes from
+	// loopback (the local proxy). A client that reaches the port directly
+	// controls the header and could otherwise claim any tailnet address.
 	addr := r.RemoteAddr
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" && isLoopbackPeer(r.RemoteAddr) {
 		addr = strings.TrimSpace(strings.Split(xff, ",")[0])
 	}
 	whois, err := tailscaleWhois(ctx, client, addr, apiURL, apiToken)
@@ -213,12 +234,15 @@ func tailscaleAuth(ctx context.Context, repo UserRepo, client *http.Client, r *h
 
 	// Auto-create on first visit.
 	// Use DisplayName as username; never store LoginName (email/PII).
+	// A name longer than the column would make the insert fail on every
+	// request, locking that person out, so it is shortened to fit.
 	newID := uuid.New()
-	username := whois.UserProfile.DisplayName
-	if username == "" {
-		username = "User-" + newID.String()[:8]
+	fullName := whois.UserProfile.DisplayName
+	if fullName == "" {
+		fullName = "User-" + newID.String()[:8]
 	}
-	displayName := username
+	username := truncateRunes(fullName, maxUsernameLen)
+	displayName := truncateRunes(fullName, maxDisplayNameLen)
 	now := time.Now()
 	u = &models.User{
 		ID:          newID,
@@ -229,13 +253,14 @@ func tailscaleAuth(ctx context.Context, repo UserRepo, client *http.Client, r *h
 		CreatedAt:   now,
 		UpdatedAt:   now,
 	}
-	if whois.UserProfile.ProfilePicURL != "" {
-		u.AvatarPath = &whois.UserProfile.ProfilePicURL
+	if pic := whois.UserProfile.ProfilePicURL; pic != "" && utf8.RuneCountInString(pic) <= maxAvatarPathLen {
+		u.AvatarPath = &pic
 	}
 	if err := repo.Create(ctx, u); err != nil {
 		// Username taken — append a short suffix and retry.
 		if strings.Contains(err.Error(), "users_username_key") {
-			u.Username = username + "-" + newID.String()[:4]
+			suffix := "-" + newID.String()[:4]
+			u.Username = truncateRunes(username, maxUsernameLen-len(suffix)) + suffix
 			if err := repo.Create(ctx, u); err != nil {
 				return nil, fmt.Errorf("create user (retry): %w", err)
 			}
@@ -244,6 +269,17 @@ func tailscaleAuth(ctx context.Context, repo UserRepo, client *http.Client, r *h
 		return nil, fmt.Errorf("create user: %w", err)
 	}
 	return u, nil
+}
+
+// isLoopbackPeer reports whether the direct TCP peer is on the loopback
+// interface, i.e. the request was relayed by a proxy running on this host.
+func isLoopbackPeer(remoteAddr string) bool {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = remoteAddr
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // tailscaleWhois calls the Tailscale local API whois endpoint for the given address.
