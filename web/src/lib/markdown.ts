@@ -8,8 +8,11 @@ marked.setOptions({
 
 const renderer = new marked.Renderer();
 
-// Links open in new tab
-renderer.link = ({ href, text }) => {
+// Links open in new tab. The link text goes through the inline parser so that
+// formatting inside it (bold, code, ...) is rendered; using the raw text showed
+// the markdown characters literally.
+renderer.link = function ({ href, tokens }) {
+	const text = this.parser.parseInline(tokens);
 	return `<a href="${href}" target="_blank" rel="noopener noreferrer">${text}</a>`;
 };
 

@@ -290,10 +290,14 @@ func (s *Server) handleUpdateServer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Broadcast server update to all clients so sidebars refresh.
+	// Broadcast server update to all clients so sidebars refresh. This reaches
+	// every connected client, members or not, so the invite code (which is
+	// what admits someone to the server) is left out of the event.
+	public := *updated
+	public.InviteCode = nil
 	out, err := json.Marshal(map[string]any{
 		"type":   "server_update",
-		"server": updated,
+		"server": public,
 	})
 	if err == nil {
 		s.hub.BroadcastAll(out)

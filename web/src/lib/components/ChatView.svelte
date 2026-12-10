@@ -183,11 +183,15 @@
 		}
 	}
 
-	function handleSend(content: string) {
-		if (!canMessage) return;
+	// Returns false when the message could not be handed to the socket, so the
+	// input keeps the text instead of silently discarding it.
+	function handleSend(content: string): boolean {
+		if (!canMessage) return false;
 		if (ws && ws.readyState === WebSocket.OPEN) {
 			sendMessage(ws, channelId, content);
+			return true;
 		}
+		return false;
 	}
 
 	// Context menu

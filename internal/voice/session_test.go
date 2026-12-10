@@ -108,6 +108,13 @@ func testVoiceSessionBidirectional(t *testing.T, config webrtc.Configuration) {
 	waitForTrack(t, first.received, "audio-"+secondID.String())
 	waitForTrack(t, second.received, "audio-"+firstID.String())
 
+	// Stop answering offers before tearing down: removing the first
+	// participant renegotiates the second, and an offer delivered to an
+	// already-closed client PeerConnection would fail the test.
+	peersMu.Lock()
+	clear(peers)
+	peersMu.Unlock()
+
 	first.pc.Close()
 	second.pc.Close()
 	session.RemoveParticipant(firstID)
@@ -253,4 +260,173 @@ func waitForTrack(t *testing.T, received <-chan string, want string) {
 			t.Fatalf("did not receive track %s", want)
 		}
 	}
+}
+
+// outputTrackSources returns the users whose audio the given participant's
+// PeerConnection carries an output track for.
+func outputTrackSources(s *VoiceSession, userID uuid.UUID) map[uuid.UUID]bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	sources := make(map[uuid.UUID]bool)
+	if p, ok := s.participants[userID]; ok {
+		for id := range p.outputTracks {
+			sources[id] = true
+		}
+	}
+	return sources
+}
+
+// When two people join while a third is still connecting (everyone joining at
+// once, or rejoining after a server restart), that third participant's
+// renegotiation is deferred twice. Both newcomers must still end up with
+// output tracks on its PeerConnection; remembering only the most recent one
+// leaves it permanently unable to hear the other.
+func TestDeferredRenegotiationAddsEveryNewParticipant(t *testing.T) {
+	channelID := uuid.New()
+	var peersMu sync.RWMutex
+	peers := make(map[uuid.UUID]*testVoicePeer)
+	var session *VoiceSession
+	session = NewVoiceSession(channelID, func(userID uuid.UUID, data []byte) {
+		peersMu.RLock()
+		peer := peers[userID]
+		peersMu.RUnlock()
+		if peer == nil {
+			return
+		}
+		go func() {
+			if err := peer.handleOffer(session, data); err != nil {
+				t.Errorf("renegotiation for %s: %v", userID, err)
+			}
+		}()
+	}, func([]byte) {}, func(uuid.UUID) {})
+
+	// The first participant has its offer but has not answered yet.
+	firstID := uuid.New()
+	firstJoin, err := session.AddParticipant(firstID, "first", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Two more people join in the meantime. Each join asks the first
+	// participant to renegotiate, and each request is deferred.
+	secondID, thirdID := uuid.New(), uuid.New()
+	for id, name := range map[uuid.UUID]string{secondID: "second", thirdID: "third"} {
+		if _, err := session.AddParticipant(id, name, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	time.Sleep(500 * time.Millisecond) // let both deferred requests register
+
+	// Now the first participant answers and connects, which runs the deferred
+	// renegotiation.
+	first := newTestVoicePeer(t, firstID, webrtc.Configuration{})
+	peersMu.Lock()
+	peers[firstID] = first
+	peersMu.Unlock()
+	if err := first.answerInitialOffer(session, firstJoin); err != nil {
+		t.Fatal(err)
+	}
+	waitForPeerState(t, first.pc, webrtc.PeerConnectionStateConnected)
+	select {
+	case <-first.renegotiated:
+	case <-time.After(10 * time.Second):
+		t.Fatal("first participant was never renegotiated")
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	var sources map[uuid.UUID]bool
+	for time.Now().Before(deadline) {
+		sources = outputTrackSources(session, firstID)
+		if sources[secondID] && sources[thirdID] {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !sources[secondID] || !sources[thirdID] {
+		t.Errorf("first participant has output tracks for second=%v third=%v, want both", sources[secondID], sources[thirdID])
+	}
+
+	peersMu.Lock()
+	clear(peers)
+	peersMu.Unlock()
+	first.pc.Close()
+	for _, id := range []uuid.UUID{firstID, secondID, thirdID} {
+		session.RemoveParticipant(id)
+	}
+}
+
+// Leaving stops the senders that carried the leaver's media on everyone else's
+// PeerConnection, and a stopped sender cannot be given a track again. A user
+// who comes back must therefore get fresh output tracks on the others.
+func TestParticipantCanLeaveAndRejoin(t *testing.T) {
+	channelID := uuid.New()
+	var peersMu sync.RWMutex
+	peers := make(map[uuid.UUID]*testVoicePeer)
+	renegotiations := make(chan struct{}, 8)
+	var session *VoiceSession
+	session = NewVoiceSession(channelID, func(userID uuid.UUID, data []byte) {
+		peersMu.RLock()
+		peer := peers[userID]
+		peersMu.RUnlock()
+		if peer == nil {
+			return
+		}
+		go func() {
+			if err := peer.handleOffer(session, data); err != nil {
+				t.Errorf("renegotiation for %s: %v", userID, err)
+			}
+			renegotiations <- struct{}{}
+		}()
+	}, func([]byte) {}, func(uuid.UUID) {})
+	waitForRenegotiation := func(step string) {
+		t.Helper()
+		select {
+		case <-renegotiations:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("stayer was not renegotiated after %s", step)
+		}
+	}
+
+	stayerID, leaverID := uuid.New(), uuid.New()
+	join, err := session.AddParticipant(stayerID, "stayer", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stayer := newTestVoicePeer(t, stayerID, webrtc.Configuration{})
+	peersMu.Lock()
+	peers[stayerID] = stayer
+	peersMu.Unlock()
+	if err := stayer.answerInitialOffer(session, join); err != nil {
+		t.Fatal(err)
+	}
+	waitForPeerState(t, stayer.pc, webrtc.PeerConnectionStateConnected)
+
+	if _, err := session.AddParticipant(leaverID, "leaver", ""); err != nil {
+		t.Fatal(err)
+	}
+	waitForRenegotiation("the first join")
+	if !outputTrackSources(session, stayerID)[leaverID] {
+		t.Fatal("stayer has no output track for the newcomer")
+	}
+
+	session.RemoveParticipant(leaverID)
+	waitForRenegotiation("the leave")
+	if outputTrackSources(session, stayerID)[leaverID] {
+		t.Fatal("stayer still has an output track for the user who left")
+	}
+
+	if _, err := session.AddParticipant(leaverID, "leaver", ""); err != nil {
+		t.Fatal(err)
+	}
+	waitForRenegotiation("the rejoin")
+	if !outputTrackSources(session, stayerID)[leaverID] {
+		t.Fatal("stayer has no output track for the user who rejoined")
+	}
+
+	peersMu.Lock()
+	clear(peers)
+	peersMu.Unlock()
+	stayer.pc.Close()
+	session.RemoveParticipant(stayerID)
+	session.RemoveParticipant(leaverID)
 }

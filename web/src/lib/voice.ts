@@ -32,6 +32,12 @@ let screenSharerUsername: string | null = null;
 let screenShareChannelId: string | null = null;
 let screenShareListeners = new Set<() => void>();
 let remoteScreenStream: MediaStream | null = null;
+// Screen video tracks received on this connection, keyed by the user who sends
+// them. The browser hands a track over once, when it is first negotiated, and
+// the same track then carries every share that user starts. So the tracks are
+// kept for as long as the connection lives, and remoteScreenStream is pointed
+// at whichever one belongs to the person sharing right now.
+const remoteScreenVideoTracks = new Map<string, MediaStreamTrack>();
 
 // Camera state
 let cameraStream: MediaStream | null = null;
@@ -138,6 +144,7 @@ export function leaveVoice(ws: WebSocket): void {
 	// Clean up remote audio/video elements
 	document.querySelectorAll('audio[data-voice-remote]').forEach(el => el.remove());
 	document.querySelectorAll('audio[data-screen-audio]').forEach(el => el.remove());
+	remoteScreenVideoTracks.clear();
 	remoteScreenStream = null;
 	screenSharerUserId = null;
 	screenSharerUsername = null;
@@ -212,6 +219,31 @@ export function subscribeVoice(fn: () => void): () => void {
 // Screen share state accessors
 function notifyScreenShare() {
 	for (const fn of screenShareListeners) fn();
+}
+
+// Points remoteScreenStream at the current sharer's video, or at nothing.
+function updateRemoteScreenStream() {
+	const track = screenSharerUserId ? remoteScreenVideoTracks.get(screenSharerUserId) : undefined;
+	if (!track) {
+		remoteScreenStream = null;
+		return;
+	}
+	if (remoteScreenStream?.getVideoTracks()[0] === track) return;
+	remoteScreenStream = new MediaStream([track]);
+}
+
+// Someone who joins while a share is running never saw its "started" event,
+// so the sharer is also read from the participant list of the joined channel.
+function adoptScreenSharerFromParticipants() {
+	if (!currentChannelId) return;
+	const sharer = participants.get(currentChannelId)?.find((p) => p.screen_sharing);
+	if (!sharer) return;
+	if (screenSharerUserId === sharer.user_id && screenShareChannelId === currentChannelId) return;
+	screenSharerUserId = sharer.user_id;
+	screenSharerUsername = sharer.username ?? null;
+	screenShareChannelId = currentChannelId;
+	updateRemoteScreenStream();
+	notifyScreenShare();
 }
 
 export function subscribeScreenShare(fn: () => void): () => void {
@@ -460,6 +492,7 @@ export function cleanupVoiceOnDisconnect(): void {
 	// Remove all remote audio/video elements
 	document.querySelectorAll('audio[data-voice-remote]').forEach(el => el.remove());
 	document.querySelectorAll('audio[data-screen-audio]').forEach(el => el.remove());
+	remoteScreenVideoTracks.clear();
 	remoteScreenStream = null;
 	screenSharerUserId = null;
 	screenSharerUsername = null;
@@ -665,26 +698,22 @@ async function handleOffer(ws: WebSocket, data: Record<string, unknown>) {
 			// Screen share tracks have stream ID starting with "screen-"
 			if (streamId.startsWith('screen-')) {
 				if (event.track.kind === 'video') {
-					// Create or update the remote screen stream
-					if (!remoteScreenStream) {
-						remoteScreenStream = new MediaStream();
-					}
-					remoteScreenStream.addTrack(event.track);
+					// Stream ID is "screen-{userId}": remember whose screen this track carries.
+					const screenUserId = streamId.slice(7); // "screen-".length = 7
+					remoteScreenVideoTracks.set(screenUserId, event.track);
 					event.track.addEventListener('ended', () => {
-						if (remoteScreenStream) {
-							remoteScreenStream.removeTrack(event.track);
-							if (remoteScreenStream.getTracks().length === 0) {
-								remoteScreenStream = null;
-							}
+						if (remoteScreenVideoTracks.get(screenUserId) === event.track) {
+							remoteScreenVideoTracks.delete(screenUserId);
 						}
+						updateRemoteScreenStream();
 						notifyScreenShare();
 					});
+					updateRemoteScreenStream();
 					notifyScreenShare();
 				} else if (event.track.kind === 'audio') {
-					// Screen share system audio — play it directly
-					if (remoteScreenStream) {
-						remoteScreenStream.addTrack(event.track);
-					}
+					// Screen share system audio — play it directly. The element stays
+					// until the track ends: like the video track, it is reused for
+					// every share this user starts.
 					const screenAudio = document.createElement('audio');
 					screenAudio.setAttribute('data-screen-audio', 'true');
 					screenAudio.autoplay = true;
@@ -791,6 +820,7 @@ function handleState(data: Record<string, unknown>) {
 	} else if (channelId) {
 		participants.delete(channelId);
 	}
+	adoptScreenSharerFromParticipants();
 	notify();
 }
 
@@ -798,6 +828,7 @@ function handleStateAll(data: Record<string, unknown>) {
 	const channels = data.channels as Record<string, VoiceParticipant[]> | undefined;
 	if (!channels) return;
 	participants = new Map(Object.entries(channels));
+	adoptScreenSharerFromParticipants();
 	notify();
 }
 
@@ -844,6 +875,7 @@ function handleScreenShareStarted(data: Record<string, unknown>) {
 	screenSharerUserId = data.user_id as string;
 	screenSharerUsername = data.username as string;
 	screenShareChannelId = data.channel_id as string;
+	updateRemoteScreenStream();
 	notifyScreenShare();
 	notify();
 }
@@ -852,9 +884,10 @@ function handleScreenShareStopped(_data: Record<string, unknown>) {
 	screenSharerUserId = null;
 	screenSharerUsername = null;
 	screenShareChannelId = null;
-	remoteScreenStream = null;
-	// Clean up screen audio elements
-	document.querySelectorAll('audio[data-screen-audio]').forEach(el => el.remove());
+	// Only the stream on show is dropped. The received tracks and the audio
+	// elements playing them stay: the next share arrives on the same tracks,
+	// and the browser does not announce them a second time.
+	updateRemoteScreenStream();
 	notifyScreenShare();
 	notify();
 }

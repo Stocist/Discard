@@ -85,14 +85,24 @@ func (m *Manager) sweepStale() {
 			m.broadcastVoiceState(channelID)
 		}
 
-		if session.IsEmpty() {
-			m.mu.Lock()
-			if session.IsEmpty() {
-				delete(m.sessions, channelID)
-			}
-			m.mu.Unlock()
-		}
+		m.removeSessionIfEmpty(channelID, session)
 	}
+}
+
+// removeSessionIfEmpty drops a channel's session once nobody is left in it.
+// It only ever removes the session it was handed: callers hold a reference
+// they looked up earlier (or, for a PeerConnection's "closed" callback, the
+// session that connection belonged to), and by now the channel may already
+// have a newer session that must be left alone.
+func (m *Manager) removeSessionIfEmpty(channelID uuid.UUID, session *VoiceSession) {
+	if !session.IsEmpty() {
+		return
+	}
+	m.mu.Lock()
+	if m.sessions[channelID] == session && session.IsEmpty() {
+		delete(m.sessions, channelID)
+	}
+	m.mu.Unlock()
 }
 
 // Join adds a user to a voice channel, creating the session if needed.
@@ -107,13 +117,7 @@ func (m *Manager) Join(channelID, userID uuid.UUID, username, avatarPath string)
 	if !ok {
 		session = NewVoiceSession(channelID, m.sendToUser, m.onEvent, func(removedUserID uuid.UUID) {
 			m.broadcastVoiceState(channelID)
-			if session.IsEmpty() {
-				m.mu.Lock()
-				if session.IsEmpty() {
-					delete(m.sessions, channelID)
-				}
-				m.mu.Unlock()
-			}
+			m.removeSessionIfEmpty(channelID, session)
 		})
 		m.sessions[channelID] = session
 	}
@@ -141,13 +145,7 @@ func (m *Manager) Leave(channelID, userID uuid.UUID) {
 	m.broadcastVoiceState(channelID)
 
 	// Clean up empty sessions
-	if session.IsEmpty() {
-		m.mu.Lock()
-		if session.IsEmpty() {
-			delete(m.sessions, channelID)
-		}
-		m.mu.Unlock()
-	}
+	m.removeSessionIfEmpty(channelID, session)
 }
 
 // HandleAnswer passes an SDP answer to the correct session.
@@ -209,13 +207,7 @@ func (m *Manager) DisconnectUser(userID uuid.UUID) {
 	for channelID, session := range sessions {
 		session.RemoveParticipant(userID)
 		m.broadcastVoiceState(channelID)
-		if session.IsEmpty() {
-			m.mu.Lock()
-			if session.IsEmpty() {
-				delete(m.sessions, channelID)
-			}
-			m.mu.Unlock()
-		}
+		m.removeSessionIfEmpty(channelID, session)
 	}
 }
 

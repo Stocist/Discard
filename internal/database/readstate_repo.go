@@ -24,13 +24,20 @@ func (r *ReadStateRepo) UpdateReadState(ctx context.Context, userID, channelID u
 }
 
 // GetUnreadCounts returns a map of channel_id -> unread count for all channels in a server.
+//
+// A channel with no read state counts every message. Otherwise messages newer
+// than the last-read message count; if that message has since been deleted
+// (or the channel was empty when it was marked read) the time of the read mark
+// is used instead, so the channel does not get stuck at zero unread.
 func (r *ReadStateRepo) GetUnreadCounts(ctx context.Context, userID, serverID uuid.UUID) (map[string]int, error) {
 	rows, err := r.DB.QueryContext(ctx,
 		`SELECT c.id, COUNT(m.id)
 		 FROM channels c
 		 LEFT JOIN channel_read_state rs ON rs.channel_id = c.id AND rs.user_id = $1
 		 LEFT JOIN messages m ON m.channel_id = c.id
-		   AND (rs.last_read_message_id IS NULL OR m.created_at > (SELECT created_at FROM messages WHERE id = rs.last_read_message_id))
+		   AND (rs.user_id IS NULL OR m.created_at > COALESCE(
+		         (SELECT created_at FROM messages WHERE id = rs.last_read_message_id),
+		         rs.last_read_at))
 		 WHERE c.server_id = $2
 		 GROUP BY c.id`,
 		userID, serverID,

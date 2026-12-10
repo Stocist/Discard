@@ -22,8 +22,12 @@ web/build/
 web/playwright-report/
 web/test-results/
 
-# Embedded frontend build artifacts (keep placeholder)
-internal/frontend/build/
+# Embedded frontend build artifacts (keep placeholder).
+# Re-include the directory first: the generic build/ rule above ignores it, and
+# git never looks inside an ignored directory, so the placeholder that
+# //go:embed needs on a fresh clone was silently left out of the repository.
+!internal/frontend/build/
+internal/frontend/build/*
 !internal/frontend/build/index.html
 
 # Environment

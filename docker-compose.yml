@@ -1,6 +1,6 @@
 services:
   tailscale:
-    image: tailscale/tailscale:v1.102.3
+    image: tailscale/tailscale:v1.106.4
     hostname: discard
     cap_add:
       - NET_ADMIN
@@ -47,7 +47,7 @@ services:
         condition: service_healthy
 
   postgres:
-    image: postgres:17.11-alpine3.23
+    image: postgres:17.12-alpine3.24
     environment:
       POSTGRES_USER: discard
       POSTGRES_PASSWORD: discard
