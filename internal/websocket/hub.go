@@ -16,12 +16,18 @@ type Hub struct {
 	channels map[uuid.UUID]map[*Client]struct{}
 
 	// allClients tracks every connected client for global broadcasts (e.g. presence).
-	allClients map[*Client]struct{}
+	allClients       map[*Client]struct{}
+	generation       uint64
+	sessionNamespace uuid.UUID
+	sessionUpdates   map[uuid.UUID]bool // account currently notifying; true if another update is pending
 
 	presence       *PresenceTracker
+	presenceMu     sync.Mutex // order snapshots, device changes and block updates
 	canSeePresence PresenceVisibilityChecker
+	audience       ChannelAudience
+	voiceMu        sync.Mutex
 
-	register   chan *Client
+	register   chan registration
 	unregister chan *Client
 
 	subscribe   chan subscribeRequest
@@ -35,7 +41,13 @@ type Hub struct {
 // PresenceVisibilityChecker returns whether viewer may see subject's presence.
 type PresenceVisibilityChecker func(ctx context.Context, viewerID, subjectID uuid.UUID) (bool, error)
 
+type registration struct {
+	client *Client
+	ready  chan struct{}
+}
+
 type subscribeRequest struct {
+	ready     chan struct{}
 	client    *Client
 	channelID uuid.UUID
 }
@@ -47,14 +59,16 @@ type broadcastRequest struct {
 
 func NewHub() *Hub {
 	return &Hub{
-		channels:    make(map[uuid.UUID]map[*Client]struct{}),
-		allClients:  make(map[*Client]struct{}),
-		presence:    NewPresenceTracker(),
-		register:    make(chan *Client),
-		unregister:  make(chan *Client),
-		subscribe:   make(chan subscribeRequest),
-		unsubscribe: make(chan subscribeRequest),
-		broadcast:   make(chan broadcastRequest, 256),
+		channels:         make(map[uuid.UUID]map[*Client]struct{}),
+		allClients:       make(map[*Client]struct{}),
+		sessionNamespace: uuid.New(),
+		sessionUpdates:   make(map[uuid.UUID]bool),
+		presence:         NewPresenceTracker(),
+		register:         make(chan registration),
+		unregister:       make(chan *Client),
+		subscribe:        make(chan subscribeRequest),
+		unsubscribe:      make(chan subscribeRequest),
+		broadcast:        make(chan broadcastRequest, 256),
 	}
 }
 
@@ -90,21 +104,35 @@ func (h *Hub) OnlineUserIDsFor(ctx context.Context, viewerID uuid.UUID) []uuid.U
 func (h *Hub) Run() {
 	for {
 		select {
-		case client := <-h.register:
+		case req := <-h.register:
+			client := req.client
 			h.mu.Lock()
+			h.generation++
+			client.generation = h.generation
 			h.allClients[client] = struct{}{}
 			h.mu.Unlock()
-			if h.presence.SetOnline(client.UserID, client) {
-				h.broadcastPresence(client.UserID, "online")
+			_, changed := h.presence.update(client.UserID, client, true)
+			close(req.ready)
+			if changed {
+				h.broadcastPresence(client.UserID)
 			}
 
 		case client := <-h.unregister:
 			h.mu.Lock()
+			if _, registered := h.allClients[client]; !registered {
+				h.mu.Unlock()
+				continue // a newer socket already retired this client
+			}
+			identified := client.sessionID != ""
 			h.removeClientLocked(client)
 			delete(h.allClients, client)
 			h.mu.Unlock()
-			if h.presence.SetOffline(client.UserID, client) {
-				h.broadcastPresence(client.UserID, "offline")
+			offline, changed := h.presence.update(client.UserID, client, false)
+			if changed {
+				h.broadcastPresence(client.UserID)
+			}
+			if !offline && identified {
+				go h.NotifySessions(client.UserID)
 			}
 
 		case req := <-h.subscribe:
@@ -120,6 +148,7 @@ func (h *Hub) Run() {
 				subs[req.client] = struct{}{}
 			}
 			h.mu.Unlock()
+			close(req.ready)
 
 		case req := <-h.unsubscribe:
 			h.mu.Lock()
@@ -151,7 +180,9 @@ func (h *Hub) Run() {
 
 // Subscribe adds a client to a channel's subscriber set.
 func (h *Hub) Subscribe(client *Client, channelID uuid.UUID) {
-	h.subscribe <- subscribeRequest{client: client, channelID: channelID}
+	ready := make(chan struct{})
+	h.subscribe <- subscribeRequest{client: client, channelID: channelID, ready: ready}
+	<-ready
 }
 
 // Unsubscribe removes a client from a channel's subscriber set.
@@ -175,20 +206,37 @@ func (h *Hub) Register(client *Client) {
 	// see the client. Setting it from the hub loop raced with the ReadPump,
 	// which starts as soon as this returns and dereferences client.hub.
 	client.hub = h
-	h.register <- client
+	// Do not start the read pump until snapshot and ping replies can be
+	// delivered. Sending to an unregistered client is intentionally a no-op.
+	ready := make(chan struct{})
+	h.register <- registration{client: client, ready: ready}
+	<-ready
 }
 
-// broadcastPresence sends a presence_update to all connected clients.
-func (h *Hub) broadcastPresence(userID uuid.UUID, status string) {
-	data, err := json.Marshal(map[string]string{
+// Hide both presence and device metadata when blocked.
+func (h *Hub) presenceUpdate(userID uuid.UUID, hidden bool) []byte {
+	devices := []string{}
+	if !hidden {
+		devices = h.presence.deviceKinds(userID)
+	}
+	status := "offline"
+	if len(devices) != 0 {
+		status = "online"
+	}
+	data, _ := json.Marshal(map[string]any{
 		"type":    "presence_update",
 		"user_id": userID.String(),
 		"status":  status,
+		"devices": devices,
 	})
-	if err != nil {
-		log.Printf("presence marshal error: %v", err)
-		return
-	}
+	return data
+}
+
+// broadcastPresence sends the user's current device set to allowed viewers.
+func (h *Hub) broadcastPresence(userID uuid.UUID) {
+	h.presenceMu.Lock()
+	defer h.presenceMu.Unlock()
+	data := h.presenceUpdate(userID, false)
 	h.mu.RLock()
 	clients := make([]*Client, 0, len(h.allClients))
 	for client := range h.allClients {
@@ -212,21 +260,20 @@ func (h *Hub) broadcastPresence(userID uuid.UUID, status string) {
 
 // NotifyBlockState synchronizes block and presence state for both users.
 func (h *Hub) NotifyBlockState(userA, userB uuid.UUID, aBlockedB, bBlockedA bool) {
+	h.presenceMu.Lock()
+	defer h.presenceMu.Unlock()
 	blockedEither := aBlockedB || bBlockedA
 	h.sendBlockState(userA, userB, blockedEither, aBlockedB)
 	h.sendBlockState(userB, userA, blockedEither, bBlockedA)
 
-	statusA, statusB := "offline", "offline"
-	if !blockedEither {
-		if h.presence.IsOnline(userA) {
-			statusA = "online"
+	for _, pair := range [][2]uuid.UUID{{userA, userB}, {userB, userA}} {
+		hide := blockedEither
+		if !hide && h.canSeePresence != nil {
+			ok, err := h.canSeePresence(context.Background(), pair[0], pair[1])
+			hide = err != nil || !ok
 		}
-		if h.presence.IsOnline(userB) {
-			statusB = "online"
-		}
+		h.SendToUser(pair[0], h.presenceUpdate(pair[1], hide))
 	}
-	h.sendPresenceUpdate(userA, userB, statusB)
-	h.sendPresenceUpdate(userB, userA, statusA)
 }
 
 func (h *Hub) sendBlockState(recipientID, otherID uuid.UUID, blockedEither, blockedByMe bool) {
@@ -235,15 +282,6 @@ func (h *Hub) sendBlockState(recipientID, otherID uuid.UUID, blockedEither, bloc
 		"user_id":        otherID.String(),
 		"blocked_either": blockedEither,
 		"blocked_by_me":  blockedByMe,
-	})
-	if err == nil {
-		h.SendToUser(recipientID, data)
-	}
-}
-
-func (h *Hub) sendPresenceUpdate(recipientID, subjectID uuid.UUID, status string) {
-	data, err := json.Marshal(map[string]string{
-		"type": "presence_update", "user_id": subjectID.String(), "status": status,
 	})
 	if err == nil {
 		h.SendToUser(recipientID, data)
@@ -291,20 +329,76 @@ func (h *Hub) HasOtherConnections(userID uuid.UUID, exclude *Client) bool {
 func (h *Hub) SendToUser(userID uuid.UUID, data []byte) {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	sent := 0
 	for client := range h.allClients {
 		if client.UserID == userID {
 			select {
 			case client.send <- data:
-				sent++
 			default:
 				log.Printf("ws: SendToUser %s: send buffer full, dropped message", userID)
 			}
 		}
 	}
-	if sent != 1 {
-		log.Printf("ws: SendToUser %s: sent to %d connections (expected 1)", userID, sent)
+}
+
+// SendToCall sends voice signalling to the connection that holds a call.
+// Someone can have the app open in several tabs or on several devices. Only
+// the connection that joined the call, or took it over after a reconnect, may
+// see its offers and network candidates: any other one answering them would
+// break the call.
+func (h *Hub) SendToCall(userID uuid.UUID, callID string, data []byte) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	sent := 0
+	for client := range h.allClients {
+		if client.UserID != userID || !client.holdsVoiceCall(callID) {
+			continue
+		}
+		select {
+		case client.send <- data:
+			sent++
+		default:
+			// A silently lost offer stalls future renegotiations. A replacement
+			// socket will claim the call and receive its outstanding offer.
+			if client.conn != nil {
+				go client.conn.Close()
+			}
+		}
 	}
+	if sent == 0 {
+		// Normal while the call's browser is between two connections. It asks
+		// to resume when it is back, and a waiting offer is sent again then.
+		log.Printf("ws: SendToCall %s: no connection holds the call, dropped message", userID)
+	}
+}
+
+// ClaimVoiceCall makes client the one connection that holds callID. Any other
+// connection of the same user that held it, such as the old socket of a tab
+// that has just reconnected, gives it up.
+func (h *Hub) ClaimVoiceCall(client *Client, callID string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if _, ok := h.allClients[client]; !ok {
+		return false
+	}
+	for other := range h.allClients {
+		if other.UserID == client.UserID && other.generation > client.generation && other.holdsVoiceCall(callID) {
+			return false
+		}
+	}
+	for other := range h.allClients {
+		if other != client && other.UserID == client.UserID {
+			other.releaseVoiceCall(callID)
+		}
+	}
+	client.holdVoiceCall(callID)
+	return true
+}
+
+func (h *Hub) registered(c *Client) bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	_, ok := h.allClients[c]
+	return ok
 }
 
 // removeClientLocked removes a client from all channels. Caller must hold h.mu write lock.

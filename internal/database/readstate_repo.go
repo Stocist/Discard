@@ -12,15 +12,27 @@ type ReadStateRepo struct {
 	DB *sql.DB
 }
 
-func (r *ReadStateRepo) UpdateReadState(ctx context.Context, userID, channelID uuid.UUID, messageID *uuid.UUID) error {
-	_, err := r.DB.ExecContext(ctx,
+// MarkRead derives the read position only after verifying membership.
+func (r *ReadStateRepo) MarkRead(ctx context.Context, userID, channelID uuid.UUID) error {
+	tx, err := r.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := lockChannelMembership(ctx, tx, channelID, userID); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx,
 		`INSERT INTO channel_read_state (user_id, channel_id, last_read_message_id, last_read_at)
-		 VALUES ($1, $2, $3, NOW())
+		 VALUES ($1, $2, (SELECT id FROM messages WHERE channel_id = $2 ORDER BY created_at DESC LIMIT 1), NOW())
 		 ON CONFLICT (user_id, channel_id) DO UPDATE
 		 SET last_read_message_id = EXCLUDED.last_read_message_id, last_read_at = EXCLUDED.last_read_at`,
-		userID, channelID, messageID,
+		userID, channelID,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // GetUnreadCounts returns a map of channel_id -> unread count for all channels in a server.
@@ -59,19 +71,4 @@ func (r *ReadStateRepo) GetUnreadCounts(ctx context.Context, userID, serverID uu
 		}
 	}
 	return counts, rows.Err()
-}
-
-// GetLatestMessageID returns the ID of the most recent message in a channel, or nil if empty.
-func (r *ReadStateRepo) GetLatestMessageID(ctx context.Context, channelID uuid.UUID) (*uuid.UUID, error) {
-	var id uuid.UUID
-	err := r.DB.QueryRowContext(ctx,
-		`SELECT id FROM messages WHERE channel_id = $1 ORDER BY created_at DESC LIMIT 1`, channelID,
-	).Scan(&id)
-	if err == sql.ErrNoRows {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	return &id, nil
 }

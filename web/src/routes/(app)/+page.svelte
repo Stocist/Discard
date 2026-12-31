@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
-	import { listServers, joinServer } from '$lib/api';
+	import { listServers, joinServer } from '#lib/api.ts';
 
 	let loading = $state(true);
 	let inviteCode = $state('');
@@ -11,7 +11,7 @@
 		try {
 			const servers = await listServers();
 			if (servers.length > 0) {
-				goto(`/servers/${servers[0].id}`, { replaceState: true });
+				goto(`/servers/${servers[0].id}`, { replace: true });
 				return;
 			}
 		} catch (e) {
@@ -79,8 +79,10 @@
 		display: flex;
 		flex-direction: column;
 		align-items: center;
-		justify-content: center;
-		padding: 32px;
+		justify-content: safe center;
+		min-width: 0;
+		overflow-y: auto;
+		padding: 32px min(5vw, 32px);
 		text-align: center;
 	}
 
@@ -99,7 +101,7 @@
 		border-radius: 8px;
 		padding: 24px;
 		width: 400px;
-		max-width: 90vw;
+		max-width: 100%;
 	}
 
 	.join-section h3 {
@@ -114,6 +116,7 @@
 
 	.join-section input {
 		flex: 1;
+		min-width: 0;
 		padding: 10px 12px;
 		background: var(--bg-input);
 		border-radius: 4px;

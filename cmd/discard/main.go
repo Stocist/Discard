@@ -6,8 +6,6 @@ import (
 	"os"
 	"strings"
 
-	"github.com/google/uuid"
-
 	"github.com/Stocist/discard/internal/database"
 	"github.com/Stocist/discard/internal/frontend"
 	"github.com/Stocist/discard/internal/server"
@@ -45,10 +43,9 @@ func main() {
 	hub := websocket.NewHub()
 	go hub.Run()
 
-	sendToUser := func(userID uuid.UUID, data []byte) {
-		hub.SendToUser(userID, data)
-	}
-	voiceMgr := voice.NewManager(hub.BroadcastAll, sendToUser)
+	voiceMgr := voice.NewManager(hub.BroadcastVoice, hub.SendToCall)
+	voiceMgr.SetCallConnected(hub.HasCall)
+	voiceMgr.SetCallChanged(hub.NotifySessions)
 	voiceMgr.StartSweeper()
 	voiceAdapter := voice.NewAdapter(voiceMgr)
 

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -145,6 +146,8 @@ func (s *Server) handleCreateServer(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, "failed to create default channel", http.StatusInternalServerError)
 		return
 	}
+
+	s.sendServerEvent([]uuid.UUID{user.ID}, serverEvent("server_create", srv))
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
@@ -290,18 +293,7 @@ func (s *Server) handleUpdateServer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Broadcast server update to all clients so sidebars refresh. This reaches
-	// every connected client, members or not, so the invite code (which is
-	// what admits someone to the server) is left out of the event.
-	public := *updated
-	public.InviteCode = nil
-	out, err := json.Marshal(map[string]any{
-		"type":   "server_update",
-		"server": public,
-	})
-	if err == nil {
-		s.hub.BroadcastAll(out)
-	}
+	s.notifyMembers(serverID, serverEvent("server_update", updated))
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(updated)
@@ -336,19 +328,22 @@ func (s *Server) handleDeleteServer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := serverRepo.DeleteServer(r.Context(), serverID); err != nil {
+	// Both lists disappear with the server through ON DELETE CASCADE.
+	members, err := (&database.ServerMemberRepo{DB: s.db}).ListMemberIDs(r.Context(), serverID)
+	if err != nil {
+		jsonError(w, "failed to list members", http.StatusInternalServerError)
+		return
+	}
+	channelIDs, err := serverRepo.DeleteServer(r.Context(), serverID)
+	if err != nil {
 		jsonError(w, "failed to delete server", http.StatusInternalServerError)
 		return
 	}
 
-	// Broadcast server deletion to all clients.
-	out, err := json.Marshal(map[string]any{
-		"type":      "server_delete",
-		"server_id": serverID.String(),
-	})
-	if err == nil {
-		s.hub.BroadcastAll(out)
+	for _, channelID := range channelIDs {
+		s.revokeChannel(channelID, uuid.Nil)
 	}
+	s.sendServerEvent(members, map[string]any{"type": "server_delete", "server_id": serverID})
 
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -414,6 +409,8 @@ func (s *Server) handleCreateChannel(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, "failed to create channel", http.StatusInternalServerError)
 		return
 	}
+
+	s.notifyMembers(serverID, map[string]any{"type": "channel_create", "channel": ch})
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
@@ -532,14 +529,7 @@ func (s *Server) handleUpdateChannel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Broadcast channel update to all connected clients.
-	out, err := json.Marshal(map[string]any{
-		"type":    "channel_update",
-		"channel": updated,
-	})
-	if err == nil {
-		s.hub.BroadcastAll(out)
-	}
+	s.notifyMembers(serverID, map[string]any{"type": "channel_update", "channel": updated})
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(updated)
@@ -601,15 +591,12 @@ func (s *Server) handleDeleteChannel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Broadcast channel deletion to all connected clients.
-	out, err := json.Marshal(map[string]string{
+	s.revokeChannel(channelID, uuid.Nil)
+	s.notifyMembers(serverID, map[string]any{
 		"type":       "channel_delete",
-		"channel_id": channelID.String(),
-		"server_id":  serverID.String(),
+		"channel_id": channelID,
+		"server_id":  serverID,
 	})
-	if err == nil {
-		s.hub.BroadcastAll(out)
-	}
 
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -703,8 +690,8 @@ func (s *Server) handleJoinServer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Broadcast member_joined to all clients so member sidebars refresh.
-	out, err := json.Marshal(map[string]any{
+	s.sendServerEvent([]uuid.UUID{user.ID}, serverEvent("server_create", srv))
+	s.notifyMembers(srv.ID, map[string]any{
 		"type":      "member_joined",
 		"server_id": srv.ID.String(),
 		"member": map[string]any{
@@ -715,9 +702,6 @@ func (s *Server) handleJoinServer(w http.ResponseWriter, r *http.Request) {
 			"role":         "member",
 		},
 	})
-	if err == nil {
-		s.hub.BroadcastAll(out)
-	}
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
@@ -797,10 +781,26 @@ func (s *Server) handleLeaveServer(w http.ResponseWriter, r *http.Request) {
 	}
 
 	memberRepo := &database.ServerMemberRepo{DB: s.db}
-	if err := memberRepo.RemoveMember(r.Context(), user.ID, serverID); err != nil {
+	// Include the leaving user's other sessions in the notification.
+	members, err := memberRepo.ListMemberIDs(r.Context(), serverID)
+	if err != nil {
+		jsonError(w, "failed to list members", http.StatusInternalServerError)
+		return
+	}
+	if !slices.Contains(members, user.ID) {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	channelIDs, err := memberRepo.RemoveMember(r.Context(), user.ID, serverID)
+	if err != nil {
 		jsonError(w, "failed to leave server", http.StatusInternalServerError)
 		return
 	}
+
+	for _, channelID := range channelIDs {
+		s.revokeChannel(channelID, user.ID)
+	}
+	s.sendServerEvent(members, map[string]any{"type": "member_left", "server_id": serverID, "user_id": user.ID})
 
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -864,6 +864,7 @@ func (s *Server) handleOpenDM(w http.ResponseWriter, r *http.Request) {
 	}
 	if view.CanMessage {
 		s.notifyDMOpened(r.Context(), targetID, channel.ID)
+		s.hub.SendToUser(user.ID, []byte(`{"type":"dm_changed"}`))
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -954,6 +955,7 @@ func (s *Server) handleCloseDM(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.hub.SendToUser(user.ID, []byte(`{"type":"dm_changed"}`))
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -1262,6 +1264,10 @@ func (s *Server) handleCreateMessage(w http.ResponseWriter, r *http.Request) {
 	}
 	msgRepo := &database.MessageRepo{DB: s.db}
 	if err := msgRepo.Create(r.Context(), msg); err != nil {
+		if errors.Is(err, database.ErrNotMember) {
+			jsonError(w, "forbidden", http.StatusForbidden)
+			return
+		}
 		if errors.Is(err, database.ErrBlocked) {
 			jsonError(w, "messaging is disabled for this conversation", http.StatusForbidden)
 			return
@@ -1306,6 +1312,7 @@ func (s *Server) handleCreateMessage(w http.ResponseWriter, r *http.Request) {
 	})
 	if err == nil {
 		s.hub.BroadcastToChannel(channelID, out)
+		s.hub.ChannelActivity(channelID)
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -1380,6 +1387,10 @@ func (s *Server) handleEditMessage(w http.ResponseWriter, r *http.Request) {
 
 	updated, err := msgRepo.Update(r.Context(), messageID, user.ID, input.Content)
 	if err != nil {
+		if errors.Is(err, database.ErrNotMember) {
+			jsonError(w, "forbidden", http.StatusForbidden)
+			return
+		}
 		if errors.Is(err, database.ErrBlocked) {
 			jsonError(w, "messaging is disabled for this conversation", http.StatusForbidden)
 			return
@@ -1434,6 +1445,10 @@ func (s *Server) handleDeleteMessage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := msgRepo.Delete(r.Context(), messageID, user.ID); err != nil {
+		if errors.Is(err, database.ErrNotMember) {
+			jsonError(w, "forbidden", http.StatusForbidden)
+			return
+		}
 		jsonError(w, "failed to delete message", http.StatusInternalServerError)
 		return
 	}
@@ -1446,6 +1461,7 @@ func (s *Server) handleDeleteMessage(w http.ResponseWriter, r *http.Request) {
 	})
 	if err == nil {
 		s.hub.BroadcastToChannel(msg.ChannelID, out)
+		s.hub.ChannelActivity(msg.ChannelID)
 	}
 
 	w.WriteHeader(http.StatusNoContent)
@@ -1468,18 +1484,17 @@ func (s *Server) handleMarkRead(w http.ResponseWriter, r *http.Request) {
 
 	rsRepo := &database.ReadStateRepo{DB: s.db}
 
-	// Find the latest message in this channel.
-	latestID, err := rsRepo.GetLatestMessageID(r.Context(), channelID)
-	if err != nil {
-		jsonError(w, "failed to get latest message", http.StatusInternalServerError)
-		return
-	}
-
-	if err := rsRepo.UpdateReadState(r.Context(), user.ID, channelID, latestID); err != nil {
+	if err := rsRepo.MarkRead(r.Context(), user.ID, channelID); err != nil {
+		if errors.Is(err, database.ErrNotMember) || errors.Is(err, sql.ErrNoRows) {
+			jsonError(w, "forbidden", http.StatusForbidden)
+			return
+		}
 		jsonError(w, "failed to update read state", http.StatusInternalServerError)
 		return
 	}
 
+	data, _ := json.Marshal(map[string]string{"type": "channel_read", "channel_id": channelID.String()})
+	s.hub.SendToUser(user.ID, data)
 	w.WriteHeader(http.StatusNoContent)
 }
 

@@ -12,7 +12,8 @@ build-backend:
 build-frontend:
 	cd web && npm run build
 
-build: build-backend build-frontend
+build: build-frontend
+	go build -overlay web/.svelte-kit/go-overlay.json -o bin/discard ./cmd/discard
 
 docker-up:
 	docker compose up -d

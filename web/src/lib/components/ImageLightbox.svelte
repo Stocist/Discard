@@ -1,5 +1,5 @@
 <script lang="ts">
-	import type { Attachment } from '$lib/types';
+	import type { Attachment } from '#lib/types.ts';
 
 	let { attachment, onclose }: {
 		attachment: Attachment;
@@ -59,8 +59,8 @@
 
 	.lightbox-close {
 		position: fixed;
-		top: 16px;
-		right: 16px;
+		top: calc(16px + var(--safe-top));
+		right: calc(16px + var(--safe-right));
 		width: 36px;
 		height: 36px;
 		display: flex;
@@ -86,11 +86,13 @@
 		gap: 12px;
 		max-width: 90vw;
 		max-height: 90vh;
+		max-height: 90dvh;
 	}
 
 	.lightbox-content img {
 		max-width: 90vw;
 		max-height: calc(90vh - 40px);
+		max-height: calc(90dvh - 40px);
 		object-fit: contain;
 		border-radius: 4px;
 	}
@@ -99,6 +101,7 @@
 		display: flex;
 		align-items: center;
 		gap: 12px;
+		max-width: 100%;
 		color: var(--text-muted);
 		font-size: 13px;
 	}

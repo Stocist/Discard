@@ -158,6 +158,7 @@
 	.lightbox-img {
 		max-width: 90vw;
 		max-height: 90vh;
+		max-height: 90dvh;
 		object-fit: contain;
 		border-radius: 8px;
 	}

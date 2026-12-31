@@ -44,6 +44,9 @@ func seedChannel(t *testing.T, db *sql.DB) (userID, serverID, channelID uuid.UUI
 	if err := (&ServerRepo{DB: db}).CreateServer(ctx, server); err != nil {
 		t.Fatal(err)
 	}
+	if err := (&ServerMemberRepo{DB: db}).AddMember(ctx, &models.ServerMember{UserID: user.ID, ServerID: server.ID}); err != nil {
+		t.Fatal(err)
+	}
 	name := "general"
 	channel := &models.Channel{ServerID: &server.ID, Name: &name, Type: "text"}
 	if err := (&ChannelRepo{DB: db}).CreateChannel(ctx, channel); err != nil {
@@ -71,7 +74,7 @@ func TestUnreadCountsSurviveDeletedLastReadMessage(t *testing.T) {
 	readState := &ReadStateRepo{DB: db}
 
 	seen := postMessage(t, db, channelID, userID, "helo")
-	if err := readState.UpdateReadState(ctx, userID, channelID, &seen.ID); err != nil {
+	if err := readState.MarkRead(ctx, userID, channelID); err != nil {
 		t.Fatal(err)
 	}
 	counts, err := readState.GetUnreadCounts(ctx, userID, serverID)
@@ -106,7 +109,7 @@ func TestUnreadCountsBaseline(t *testing.T) {
 	readState := &ReadStateRepo{DB: db}
 
 	postMessage(t, db, channelID, userID, "one")
-	second := postMessage(t, db, channelID, userID, "two")
+	postMessage(t, db, channelID, userID, "two")
 
 	counts, err := readState.GetUnreadCounts(ctx, userID, serverID)
 	if err != nil {
@@ -116,7 +119,7 @@ func TestUnreadCountsBaseline(t *testing.T) {
 		t.Fatalf("unread for a never-opened channel = %d, want 2", got)
 	}
 
-	if err := readState.UpdateReadState(ctx, userID, channelID, &second.ID); err != nil {
+	if err := readState.MarkRead(ctx, userID, channelID); err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(5 * time.Millisecond)

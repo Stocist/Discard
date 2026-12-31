@@ -1,10 +1,11 @@
 <script lang="ts">
+	import DeviceIcon from './DeviceIcon.svelte';
 	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
-	import type { ServerMember } from '$lib/types';
-	import { isUserOnline, subscribePresence } from '$lib/ws';
-	import { openDM, blockUser, avatarSrc } from '$lib/api';
-	import { applyBlockState } from '$lib/blocks';
+	import type { ServerMember } from '#lib/types.ts';
+	import { isUserOnline, subscribePresence, onlineDevices } from '#lib/ws.ts';
+	import { openDM, blockUser, avatarSrc } from '#lib/api.ts';
+	import { applyBlockState } from '#lib/blocks.ts';
 
 	let { members = [], visible = true, currentUserId = '' }: {
 		members?: ServerMember[];
@@ -15,6 +16,11 @@
 	let failedAvatars = $state(new Set<string>());
 	let presenceTick = $state(0);
 	onMount(() => subscribePresence(() => { presenceTick++; }));
+
+	function devicesFor(userId: string) {
+		void presenceTick;
+		return onlineDevices(userId);
+	}
 
 	function checkOnline(userId: string): boolean {
 		void presenceTick;
@@ -81,6 +87,11 @@
 							<span class="presence-dot online"></span>
 						</div>
 						<span class="member-name">{member.nickname ?? member.display_name ?? member.username ?? member.user_id.slice(0, 8)}</span>
+						<span class="member-devices">
+							{#each devicesFor(member.user_id) as kind}
+								<DeviceIcon {kind} />
+							{/each}
+						</span>
 					</div>
 				{/each}
 			{/if}
@@ -226,6 +237,9 @@
 	.presence-dot.online {
 		background-color: var(--accent);
 	}
+
+	.member-devices { display: flex; gap: 3px; align-items: center; color: var(--accent); margin-left: auto; }
+	.member-devices:empty { display: none; }
 
 	.member-name {
 		white-space: nowrap;

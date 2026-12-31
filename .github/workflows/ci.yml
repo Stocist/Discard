@@ -11,6 +11,22 @@ permissions:
 jobs:
   backend:
     runs-on: ubuntu-latest
+    services: &postgres
+      postgres:
+        image: postgres:17.12-alpine3.24
+        env:
+          POSTGRES_USER: discard
+          POSTGRES_PASSWORD: discard
+          POSTGRES_DB: discard
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U discard"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      DISCARD_TEST_DATABASE_URL: postgres://discard:discard@127.0.0.1:5432/discard?sslmode=disable
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -35,24 +51,12 @@ jobs:
       - run: npm install --global npm@11.21.3
       - run: npm ci
       - run: npm run check
+      - run: node --test worker.test.mjs
       - run: npm run build
 
   voice-e2e:
     runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:17.12-alpine3.24
-        env:
-          POSTGRES_USER: discard
-          POSTGRES_PASSWORD: discard
-          POSTGRES_DB: discard
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U discard"
-          --health-interval 5s
-          --health-timeout 3s
-          --health-retries 10
+    services: *postgres
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -69,6 +73,7 @@ jobs:
         working-directory: web
       - run: npx playwright install --with-deps chromium
         working-directory: web
+      - run: make build
       - name: Start application
         env:
           DATABASE_URL: postgres://discard:discard@127.0.0.1:5432/discard?sslmode=disable
@@ -81,11 +86,12 @@ jobs:
           # network address.
           host_ip="$(hostname -I | awk '{print $1}')"
           export TURN_PUBLIC_IP="$host_ip"
-          go run ./cmd/discard > "$RUNNER_TEMP/discard.log" 2>&1 &
+          bin/discard > "$RUNNER_TEMP/discard.log" 2>&1 &
           cd web
           API_TARGET="http://${host_ip}:4000" npm run dev -- --host 127.0.0.1 > "$RUNNER_TEMP/vite.log" 2>&1 &
           for attempt in {1..60}; do
-            if curl --fail --insecure --silent https://127.0.0.1:5173/api/me?dev_user=0 > /dev/null; then
+            if curl --fail --insecure --silent 'https://127.0.0.1:5173/api/me?dev_user=0' > /dev/null; then
+              curl --fail --silent http://127.0.0.1:4000/ | cmp - build/index.html
               exit 0
             fi
             sleep 1

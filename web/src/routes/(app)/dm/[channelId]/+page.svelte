@@ -1,24 +1,16 @@
 <script lang="ts">
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
-	import { getDM } from '$lib/api';
-	import { keepWSConnection } from '$lib/ws';
-	import { captureBlockStateRevisions, isBlockedEither, primeConversationBlockState, subscribeBlockState as subscribeBlocks } from '$lib/blocks';
-	import type { DMChannelView } from '$lib/types';
-	import ChatView from '$lib/components/ChatView.svelte';
+	import { getDM } from '#lib/api.ts';
+	import { getSocketContext } from '#lib/ws.ts';
+	import { captureBlockStateRevisions, isBlockedEither, primeConversationBlockState, subscribeBlockState as subscribeBlocks } from '#lib/blocks.ts';
+	import type { DMChannelView } from '#lib/types.ts';
+	import ChatView from '#lib/components/ChatView.svelte';
 
 	const channelId = $derived(page.params.channelId ?? '');
 	let dm = $state<DMChannelView | null>(null);
-	let sharedWs = $state<WebSocket | undefined>(undefined);
+	const socket = getSocketContext();
 	let blockStateTick = $state(0);
-
-	$effect(() => {
-		const stop = keepWSConnection((next) => { sharedWs = next; });
-		return () => {
-			sharedWs = undefined;
-			stop();
-		};
-	});
 
 	$effect(() => subscribeBlocks(() => { blockStateTick++; }));
 
@@ -47,7 +39,7 @@
 </script>
 
 {#if dm}
-	<ChatView {channelId} {channelName} ws={sharedWs} isDM canMessage={canMessage} />
+	<ChatView {channelId} {channelName} ws={socket()} isDM canMessage={canMessage} />
 {:else}
 	<div class="loading">Loading conversation...</div>
 {/if}

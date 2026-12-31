@@ -23,6 +23,8 @@ func TestMessageCreateRejectsBlockedDMInsideTransaction(t *testing.T) {
 	mock.ExpectBegin()
 	mock.ExpectQuery("SELECT server_id FROM channels").WithArgs(channelID).
 		WillReturnRows(sqlmock.NewRows([]string{"server_id"}).AddRow(nil))
+	mock.ExpectQuery("SELECT user_id FROM dm_members WHERE channel_id = .1 AND user_id = .2 FOR KEY SHARE").WithArgs(channelID, authorID).
+		WillReturnRows(sqlmock.NewRows([]string{"user_id"}).AddRow(authorID))
 	mock.ExpectQuery("SELECT user_id FROM dm_members").WithArgs(channelID, authorID).
 		WillReturnRows(sqlmock.NewRows([]string{"user_id"}).AddRow(otherID))
 	mock.ExpectQuery("SELECT id FROM users").WithArgs(authorID, otherID).
@@ -60,6 +62,8 @@ func TestMessageUpdateRejectsBlockedDMInsideTransaction(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows([]string{"channel_id"}).AddRow(channelID))
 	mock.ExpectQuery("SELECT server_id FROM channels").WithArgs(channelID).
 		WillReturnRows(sqlmock.NewRows([]string{"server_id"}).AddRow(nil))
+	mock.ExpectQuery("SELECT user_id FROM dm_members WHERE channel_id = .1 AND user_id = .2 FOR KEY SHARE").WithArgs(channelID, authorID).
+		WillReturnRows(sqlmock.NewRows([]string{"user_id"}).AddRow(authorID))
 	mock.ExpectQuery("SELECT user_id FROM dm_members").WithArgs(channelID, authorID).
 		WillReturnRows(sqlmock.NewRows([]string{"user_id"}).AddRow(otherID))
 	mock.ExpectQuery("SELECT id FROM users").WithArgs(authorID, otherID).

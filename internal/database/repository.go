@@ -11,6 +11,7 @@ import (
 )
 
 var (
+	ErrNotMember      = errors.New("not a member of this channel")
 	ErrBlocked        = errors.New("messaging is disabled for this conversation")
 	ErrNoSharedServer = errors.New("users do not share a server")
 )
@@ -158,19 +159,43 @@ func (r *ServerRepo) UpdateServer(ctx context.Context, id uuid.UUID, name string
 	return s, nil
 }
 
-func (r *ServerRepo) DeleteServer(ctx context.Context, id uuid.UUID) error {
-	result, err := r.DB.ExecContext(ctx, `DELETE FROM servers WHERE id = $1`, id)
+// removeWithChannels snapshots channel IDs and removes a server or a member
+// in the same transaction. An INSERT into channels takes a key-share lock on
+// the parent via its foreign key. Lock the parent first, then use a fresh
+// snapshot so a channel created during departure cannot escape revocation.
+func removeWithChannels(ctx context.Context, db *sql.DB, serverID uuid.UUID, query string, args ...any) ([]uuid.UUID, error) {
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	n, err := result.RowsAffected()
+	defer tx.Rollback()
+	var id uuid.UUID
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM servers WHERE id = $1 FOR UPDATE`, serverID).Scan(&id); err != nil {
+		return nil, err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT id FROM channels WHERE server_id = $1`, serverID)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if n == 0 {
-		return sql.ErrNoRows
+	defer rows.Close()
+	var channels []uuid.UUID
+	for rows.Next() {
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		channels = append(channels, id)
 	}
-	return nil
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+		return nil, err
+	}
+	return channels, tx.Commit()
+}
+
+func (r *ServerRepo) DeleteServer(ctx context.Context, id uuid.UUID) ([]uuid.UUID, error) {
+	return removeWithChannels(ctx, r.DB, id, `DELETE FROM servers WHERE id = $1`, id)
 }
 
 // ChannelRepo handles channel-related database operations.
@@ -268,12 +293,11 @@ func (r *ServerMemberRepo) AddMember(ctx context.Context, m *models.ServerMember
 	return err
 }
 
-func (r *ServerMemberRepo) RemoveMember(ctx context.Context, userID, serverID uuid.UUID) error {
-	_, err := r.DB.ExecContext(ctx,
+func (r *ServerMemberRepo) RemoveMember(ctx context.Context, userID, serverID uuid.UUID) ([]uuid.UUID, error) {
+	return removeWithChannels(ctx, r.DB, serverID,
 		`DELETE FROM server_members WHERE user_id = $1 AND server_id = $2`,
 		userID, serverID,
 	)
-	return err
 }
 
 func (r *ServerMemberRepo) ListMembers(ctx context.Context, serverID uuid.UUID) ([]models.ServerMember, error) {
@@ -640,7 +664,7 @@ func (r *MessageRepo) Create(ctx context.Context, m *models.Message) error {
 		return err
 	}
 	defer tx.Rollback()
-	if err := lockDMConversation(ctx, tx, m.ChannelID, m.AuthorID); err != nil {
+	if err := lockMessageWrite(ctx, tx, m.ChannelID, m.AuthorID); err != nil {
 		return err
 	}
 	m.ID = uuid.New()
@@ -688,7 +712,7 @@ func (r *MessageRepo) Update(ctx context.Context, messageID, authorID uuid.UUID,
 	).Scan(&channelID); err != nil {
 		return nil, err
 	}
-	if err := lockDMConversation(ctx, tx, channelID, authorID); err != nil {
+	if err := lockMessageWrite(ctx, tx, channelID, authorID); err != nil {
 		return nil, err
 	}
 	m := &models.Message{}
@@ -711,13 +735,34 @@ func (r *MessageRepo) Update(ctx context.Context, messageID, authorID uuid.UUID,
 	return m, nil
 }
 
-func lockDMConversation(ctx context.Context, tx *sql.Tx, channelID, userID uuid.UUID) error {
+// lockChannelMembership pins the authorization row until commit. A departure
+// that committed first wins, even if the API checked membership before upload.
+// Closed DMs keep their membership, history and right to delete own messages.
+func lockChannelMembership(ctx context.Context, tx *sql.Tx, channelID, userID uuid.UUID) (isDM bool, err error) {
 	var serverID *uuid.UUID
-	if err := tx.QueryRowContext(ctx, `SELECT server_id FROM channels WHERE id = $1`, channelID).Scan(&serverID); err != nil {
-		return err
+	if err := tx.QueryRowContext(ctx, `SELECT server_id FROM channels WHERE id = $1 FOR KEY SHARE`, channelID).Scan(&serverID); err != nil {
+		return false, err
 	}
-	if serverID != nil {
-		return nil
+	var member uuid.UUID
+	if serverID == nil {
+		err = tx.QueryRowContext(ctx,
+			`SELECT user_id FROM dm_members WHERE channel_id = $1 AND user_id = $2 FOR KEY SHARE`,
+			channelID, userID).Scan(&member)
+	} else {
+		err = tx.QueryRowContext(ctx,
+			`SELECT user_id FROM server_members WHERE server_id = $1 AND user_id = $2 FOR KEY SHARE`,
+			*serverID, userID).Scan(&member)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, ErrNotMember
+	}
+	return serverID == nil, err
+}
+
+func lockMessageWrite(ctx context.Context, tx *sql.Tx, channelID, userID uuid.UUID) error {
+	isDM, err := lockChannelMembership(ctx, tx, channelID, userID)
+	if err != nil || !isDM {
+		return err
 	}
 	var otherID uuid.UUID
 	if err := tx.QueryRowContext(ctx,
@@ -770,7 +815,21 @@ func lockUserPair(ctx context.Context, tx *sql.Tx, userA, userB uuid.UUID) error
 }
 
 func (r *MessageRepo) Delete(ctx context.Context, messageID, authorID uuid.UUID) error {
-	result, err := r.DB.ExecContext(ctx,
+	tx, err := r.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var channelID uuid.UUID
+	if err := tx.QueryRowContext(ctx,
+		`SELECT channel_id FROM messages WHERE id = $1 AND author_id = $2`, messageID, authorID,
+	).Scan(&channelID); err != nil {
+		return err
+	}
+	if _, err := lockChannelMembership(ctx, tx, channelID, authorID); err != nil {
+		return err
+	}
+	result, err := tx.ExecContext(ctx,
 		`DELETE FROM messages WHERE id = $1 AND author_id = $2`,
 		messageID, authorID,
 	)
@@ -784,7 +843,7 @@ func (r *MessageRepo) Delete(ctx context.Context, messageID, authorID uuid.UUID)
 	if n == 0 {
 		return sql.ErrNoRows
 	}
-	return nil
+	return tx.Commit()
 }
 
 func (r *MessageRepo) ListByChannel(ctx context.Context, channelID uuid.UUID, before *uuid.UUID, limit int) ([]models.Message, error) {

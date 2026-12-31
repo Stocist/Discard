@@ -8,7 +8,7 @@ import (
 )
 
 func newTestManager() *Manager {
-	return NewManager(func([]byte) {}, func(uuid.UUID, []byte) {})
+	return NewManager(func([]byte) {}, func(uuid.UUID, string, []byte) {})
 }
 
 // channelParticipants returns the manager's view of who is in the channel.
@@ -25,13 +25,13 @@ func TestRejoiningSameChannelKeepsNewSession(t *testing.T) {
 	m := newTestManager()
 	channelID, userID := uuid.New(), uuid.New()
 
-	if _, _, err := m.Join(channelID, userID, "solo", ""); err != nil {
+	if _, err := m.Join(channelID, userID, "before-reload", "solo", ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := m.Join(channelID, userID, "solo", ""); err != nil {
+	if _, err := m.Join(channelID, userID, "after-reload", "solo", ""); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { m.Leave(channelID, userID) })
+	t.Cleanup(func() { m.Leave(channelID, userID, "after-reload") })
 
 	// The stale callback is asynchronous, so watch for a while.
 	deadline := time.Now().Add(2 * time.Second)

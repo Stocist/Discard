@@ -56,7 +56,7 @@ func testVoiceSessionBidirectional(t *testing.T, config webrtc.Configuration) {
 	var peersMu sync.RWMutex
 	peers := make(map[uuid.UUID]*testVoicePeer)
 	var session *VoiceSession
-	session = NewVoiceSession(channelID, func(userID uuid.UUID, data []byte) {
+	session = NewVoiceSession(channelID, func(userID uuid.UUID, _ string, data []byte) {
 		peersMu.RLock()
 		peer := peers[userID]
 		peersMu.RUnlock()
@@ -71,7 +71,7 @@ func testVoiceSessionBidirectional(t *testing.T, config webrtc.Configuration) {
 	}, func([]byte) {}, func(uuid.UUID) {})
 
 	firstID := uuid.New()
-	firstJoin, err := session.AddParticipant(firstID, "first", "")
+	firstJoin, err := session.AddParticipant(firstID, testCallID(firstID), "first", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +85,7 @@ func testVoiceSessionBidirectional(t *testing.T, config webrtc.Configuration) {
 	waitForPeerState(t, first.pc, webrtc.PeerConnectionStateConnected)
 
 	secondID := uuid.New()
-	secondJoin, err := session.AddParticipant(secondID, "second", "")
+	secondJoin, err := session.AddParticipant(secondID, testCallID(secondID), "second", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,6 +140,11 @@ func newTestVoicePeer(t *testing.T, userID uuid.UUID, config webrtc.Configuratio
 	return peer
 }
 
+// testCallID is the call ID a test peer joins with: one "tab" per user.
+func testCallID(userID uuid.UUID) string {
+	return "call-" + userID.String()
+}
+
 func (p *testVoicePeer) answerInitialOffer(session *VoiceSession, result *JoinResult) error {
 	var offer webrtc.SessionDescription
 	if err := json.Unmarshal(result.SDP, &offer); err != nil {
@@ -161,13 +166,14 @@ func (p *testVoicePeer) answerInitialOffer(session *VoiceSession, result *JoinRe
 	}
 	p.mic = mic
 	go drainRTCP(sender)
-	return p.answer(session)
+	return p.answer(session, result.OfferID)
 }
 
 func (p *testVoicePeer) handleOffer(session *VoiceSession, data []byte) error {
 	var event struct {
-		Type string                     `json:"type"`
-		SDP  *webrtc.SessionDescription `json:"sdp"`
+		Type    string                     `json:"type"`
+		OfferID uint64                     `json:"offer_id"`
+		SDP     *webrtc.SessionDescription `json:"sdp"`
 	}
 	if err := json.Unmarshal(data, &event); err != nil {
 		return err
@@ -178,7 +184,7 @@ func (p *testVoicePeer) handleOffer(session *VoiceSession, data []byte) error {
 	if err := p.pc.SetRemoteDescription(*event.SDP); err != nil {
 		return err
 	}
-	if err := p.answer(session); err != nil {
+	if err := p.answer(session, event.OfferID); err != nil {
 		return err
 	}
 	select {
@@ -188,7 +194,7 @@ func (p *testVoicePeer) handleOffer(session *VoiceSession, data []byte) error {
 	return nil
 }
 
-func (p *testVoicePeer) answer(session *VoiceSession) error {
+func (p *testVoicePeer) answer(session *VoiceSession, offerID uint64) error {
 	answer, err := p.pc.CreateAnswer(nil)
 	if err != nil {
 		return err
@@ -206,7 +212,7 @@ func (p *testVoicePeer) answer(session *VoiceSession) error {
 	if err != nil {
 		return err
 	}
-	return session.HandleAnswer(p.userID, raw)
+	return session.HandleAnswer(p.userID, testCallID(p.userID), offerID, raw)
 }
 
 func drainRTCP(sender *webrtc.RTPSender) {
@@ -286,7 +292,7 @@ func TestDeferredRenegotiationAddsEveryNewParticipant(t *testing.T) {
 	var peersMu sync.RWMutex
 	peers := make(map[uuid.UUID]*testVoicePeer)
 	var session *VoiceSession
-	session = NewVoiceSession(channelID, func(userID uuid.UUID, data []byte) {
+	session = NewVoiceSession(channelID, func(userID uuid.UUID, _ string, data []byte) {
 		peersMu.RLock()
 		peer := peers[userID]
 		peersMu.RUnlock()
@@ -302,7 +308,7 @@ func TestDeferredRenegotiationAddsEveryNewParticipant(t *testing.T) {
 
 	// The first participant has its offer but has not answered yet.
 	firstID := uuid.New()
-	firstJoin, err := session.AddParticipant(firstID, "first", "")
+	firstJoin, err := session.AddParticipant(firstID, testCallID(firstID), "first", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -311,7 +317,7 @@ func TestDeferredRenegotiationAddsEveryNewParticipant(t *testing.T) {
 	// participant to renegotiate, and each request is deferred.
 	secondID, thirdID := uuid.New(), uuid.New()
 	for id, name := range map[uuid.UUID]string{secondID: "second", thirdID: "third"} {
-		if _, err := session.AddParticipant(id, name, ""); err != nil {
+		if _, err := session.AddParticipant(id, testCallID(id), name, ""); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -364,7 +370,7 @@ func TestParticipantCanLeaveAndRejoin(t *testing.T) {
 	peers := make(map[uuid.UUID]*testVoicePeer)
 	renegotiations := make(chan struct{}, 8)
 	var session *VoiceSession
-	session = NewVoiceSession(channelID, func(userID uuid.UUID, data []byte) {
+	session = NewVoiceSession(channelID, func(userID uuid.UUID, _ string, data []byte) {
 		peersMu.RLock()
 		peer := peers[userID]
 		peersMu.RUnlock()
@@ -388,7 +394,7 @@ func TestParticipantCanLeaveAndRejoin(t *testing.T) {
 	}
 
 	stayerID, leaverID := uuid.New(), uuid.New()
-	join, err := session.AddParticipant(stayerID, "stayer", "")
+	join, err := session.AddParticipant(stayerID, testCallID(stayerID), "stayer", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -401,7 +407,7 @@ func TestParticipantCanLeaveAndRejoin(t *testing.T) {
 	}
 	waitForPeerState(t, stayer.pc, webrtc.PeerConnectionStateConnected)
 
-	if _, err := session.AddParticipant(leaverID, "leaver", ""); err != nil {
+	if _, err := session.AddParticipant(leaverID, testCallID(leaverID), "leaver", ""); err != nil {
 		t.Fatal(err)
 	}
 	waitForRenegotiation("the first join")
@@ -415,7 +421,7 @@ func TestParticipantCanLeaveAndRejoin(t *testing.T) {
 		t.Fatal("stayer still has an output track for the user who left")
 	}
 
-	if _, err := session.AddParticipant(leaverID, "leaver", ""); err != nil {
+	if _, err := session.AddParticipant(leaverID, testCallID(leaverID), "leaver", ""); err != nil {
 		t.Fatal(err)
 	}
 	waitForRenegotiation("the rejoin")

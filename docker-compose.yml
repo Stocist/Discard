@@ -7,22 +7,17 @@ services:
       - SYS_MODULE
     environment:
       - TS_AUTHKEY=${TS_AUTHKEY}
+      - TS_AUTH_ONCE=true
       - TS_STATE_DIR=/var/lib/tailscale
       - TS_USERSPACE=false
       - TS_SOCKET=/var/run/tailscale/tailscaled.sock
       - TS_EXTRA_ARGS=--netfilter-mode=off
-    # tailscale serve is applied via entrypoint command below
-    entrypoint: /bin/sh
-    command:
-      - -c
-      - |
-        /usr/local/bin/containerboot &
-        sleep 5
-        tailscale serve --bg http://127.0.0.1:4000
-        wait
+      - TS_SERVE_CONFIG=/config/serve.json
     volumes:
       - tailscale-state:/var/lib/tailscale
       - tailscale-sock:/var/run/tailscale
+      # Mount the directory so containerboot sees config file replacements.
+      - ./tailscale:/config:ro
     devices:
       - /dev/net/tun:/dev/net/tun
     networks:
@@ -31,6 +26,7 @@ services:
 
   discard:
     build: .
+    restart: unless-stopped
     network_mode: service:tailscale
     environment:
       - DATABASE_URL=postgres://discard:discard@postgres:5432/discard?sslmode=disable

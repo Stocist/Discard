@@ -1,10 +1,10 @@
 <script lang="ts">
-	import type { Message } from '$lib/types';
-	import { listMessages, editMessage, deleteMessage, avatarSrc } from '$lib/api';
-	import { fetchMe } from '$lib/api';
-	import { subscribe, unsubscribe, sendMessage } from '$lib/ws';
-	import { isBlockedByMe, subscribeBlockState } from '$lib/blocks';
-	import { renderMarkdown } from '$lib/markdown';
+	import type { Message, WSMessage, WSMessageDelete, WSMessageEdit } from '#lib/types.ts';
+	import { listMessages, editMessage, deleteMessage, avatarSrc } from '#lib/api.ts';
+	import { getSessionContext } from '#lib/sessions.ts';
+	import { subscribe, unsubscribe, sendMessage } from '#lib/ws.ts';
+	import { isBlockedByMe, subscribeBlockState } from '#lib/blocks.ts';
+	import { renderMarkdown } from '#lib/markdown.ts';
 	import MessageInput from './MessageInput.svelte';
 	import AttachmentPreview from './AttachmentPreview.svelte';
 	import ContextMenu from './ContextMenu.svelte';
@@ -39,7 +39,8 @@
 	let isAtBottom = $state(true);
 
 	// Current user ID for ownership checks
-	let currentUserId = $state<string | null>(null);
+	const account = getSessionContext();
+	const currentUserId = $derived(account.userId);
 	let failedAvatars = $state(new Set<string>());
 	let blockStateTick = $state(0);
 	$effect(() => subscribeBlockState(() => { blockStateTick++; }));
@@ -55,11 +56,6 @@
 	// Inline edit state
 	let editingMessageId = $state<string | null>(null);
 	let editContent = $state('');
-
-	// Load current user on mount
-	$effect(() => {
-		fetchMe().then(u => { currentUserId = u.id; }).catch(() => {});
-	});
 
 	function formatTime(dateStr: string): string {
 		const d = new Date(dateStr);
@@ -89,76 +85,89 @@
 		isAtBottom = scrollHeight - scrollTop - clientHeight < 40;
 	}
 
-	// Main effect: loads messages + subscribes to channel on shared WebSocket
+	type ChatEvent = WSMessage | WSMessageEdit | WSMessageDelete;
+
+	function applyMessage(list: Message[], event: ChatEvent): Message[] {
+		if (event.type === 'message_delete') return list.filter(m => m.id !== event.message_id);
+		if (event.type === 'message_edit') {
+			return list.map(m => m.id === event.message.id ? { ...m, ...event.message } : m);
+		}
+		return list.some(m => m.id === event.message.id) ? list : [...list, event.message];
+	}
+
+	// A socket may be replaced while the channel stays mounted. Keep the
+	// conversation visible during reconnect, but clear it when switching rooms.
 	$effect(() => {
 		const cid = channelId;
-		const conn = ws;
-		let cancelled = false;
-
 		messages = [];
 		hasMore = true;
 		isAtBottom = true;
 		editingMessageId = null;
 		contextMenu = null;
+		loadingMore = false;
+		if (!cid) return;
+	});
 
-		// Load history (API returns newest-first, reverse for display)
-		(async () => {
+	$effect(() => {
+		const cid = channelId;
+		const conn = ws;
+		if (!conn || !cid) return;
+		let cancelled = false;
+		let pending: ChatEvent[] | null = null;
+
+		// The server confirms that the subscription is live before we read
+		// history. Replay overlapping events by ID so a slow response cannot
+		// lose, duplicate or resurrect a message.
+		async function loadHistory() {
+			const overlap: ChatEvent[] = [];
+			pending = overlap;
 			try {
 				const msgs = await listMessages(cid, undefined, 50);
-				if (cancelled) return;
-				messages = msgs.reverse();
+				if (cancelled || pending !== overlap) return;
 				hasMore = msgs.length >= 50;
-				requestAnimationFrame(scrollToBottom);
-			} catch (e) {
-				if (!cancelled) console.error('Failed to load messages:', e);
+				messages = overlap.reduce(applyMessage, msgs.reverse());
+				if (isAtBottom) requestAnimationFrame(scrollToBottom);
+			} catch (error) {
+				if (!cancelled) console.error('Failed to load messages:', error);
+			} finally {
+				if (pending === overlap) pending = null;
 			}
-		})();
-
-		if (!conn) return;
-
-		// Subscribe to channel on the shared WS
-		function doSubscribe() {
-			if (cancelled || !conn) return;
-			subscribe(conn, cid);
 		}
 
-		if (conn.readyState === WebSocket.OPEN) {
-			doSubscribe();
-		} else {
-			conn.addEventListener('open', doSubscribe);
+		function doSubscribe() {
+			if (!cancelled) subscribe(conn!, cid);
 		}
 
 		function handleMessage(event: MessageEvent) {
 			if (cancelled) return;
+			let data;
 			try {
-				const data = JSON.parse(event.data);
-				if (data.type === 'message' && data.message) {
-					messages = [...messages, data.message as Message];
-					if (isAtBottom) {
-						requestAnimationFrame(scrollToBottom);
-					}
-				} else if (data.type === 'message_edit' && data.message) {
-					const edited = data.message as Message;
-					messages = messages.map(m => m.id === edited.id ? edited : m);
-				} else if (data.type === 'message_delete' && data.message_id) {
-					messages = messages.filter(m => m.id !== data.message_id);
-				}
+				data = JSON.parse(event.data);
 			} catch {
-				// ignore
+				return;
 			}
+			if (data.type === 'subscribed' && data.channel_id === cid) {
+				void loadHistory();
+				return;
+			}
+			if (data.type === 'message_delete') {
+				if (data.channel_id !== cid) return;
+			} else if ((data.type !== 'message' && data.type !== 'message_edit') || data.message?.channel_id !== cid) {
+				return;
+			}
+			pending?.push(data);
+			messages = applyMessage(messages, data);
+			if (isAtBottom && data.type === 'message') requestAnimationFrame(scrollToBottom);
 		}
 
 		conn.addEventListener('message', handleMessage);
-
+		if (conn.readyState === WebSocket.OPEN) doSubscribe();
+		else conn.addEventListener('open', doSubscribe);
 		return () => {
 			cancelled = true;
-			if (conn) {
-				conn.removeEventListener('open', doSubscribe);
-				conn.removeEventListener('message', handleMessage);
-				if (conn.readyState === WebSocket.OPEN) {
-					unsubscribe(conn, cid);
-				}
-			}
+			conn.removeEventListener('open', doSubscribe);
+			conn.removeEventListener('message', handleMessage);
+			if (conn.readyState === WebSocket.OPEN) unsubscribe(conn, cid);
 		};
 	});
 
@@ -168,7 +177,9 @@
 		const prevHeight = messagesEl?.scrollHeight ?? 0;
 		try {
 			const oldest = messages[0];
-			const older = await listMessages(channelId, oldest.id, 50);
+			const cid = channelId;
+			const older = await listMessages(cid, oldest.id, 50);
+			if (cid !== channelId || messages[0]?.id !== oldest.id) return;
 			if (older.length < 50) hasMore = false;
 			messages = [...older.reverse(), ...messages];
 			requestAnimationFrame(() => {
@@ -344,7 +355,9 @@
 		{/if}
 	</div>
 
-	<MessageInput {channelId} {channelName} onSend={handleSend} disabled={!canMessage} {isDM} />
+	{#key channelId}
+		<MessageInput {channelId} {channelName} onSend={handleSend} disabled={!canMessage} {isDM} />
+	{/key}
 </div>
 
 {#if contextMenu}

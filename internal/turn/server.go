@@ -42,23 +42,6 @@ func Start(realm string) (*turn.Server, string, error) {
 		return nil, "", fmt.Errorf("failed to listen on %s: %v", addr, err)
 	}
 
-	// The relay address is what the TURN server hands back to the browser as
-	// the relayed transport address. It MUST be an IP the client can actually
-	// reach — bind on 0.0.0.0 but advertise the resolved tailnet/public IP.
-	relayIP := resolveRelayIP()
-
-	var relayGen turn.RelayAddressGenerator
-	if relayIP != nil {
-		relayGen = &turn.RelayAddressGeneratorStatic{RelayAddress: relayIP, Address: "0.0.0.0"}
-		log.Printf("TURN relay address: %s", relayIP)
-	} else {
-		// Last resort: keep startup working, but TURN relay will be unusable
-		// (browsers report "TURN server appears to be broken"). Direct/host
-		// candidates may still connect.
-		relayGen = &turn.RelayAddressGeneratorNone{Address: "0.0.0.0"}
-		log.Println("WARNING: could not resolve a reachable TURN relay IP — set TURN_PUBLIC_IP; relay fallback will not work")
-	}
-
 	s, err := turn.NewServer(turn.ServerConfig{
 		Realm: realm,
 		AuthHandler: func(ra *turn.RequestAttributes) (string, []byte, bool) {
@@ -72,7 +55,7 @@ func Start(realm string) (*turn.Server, string, error) {
 			return ra.Username, turn.GenerateAuthKey(ra.Username, ra.Realm, password), true
 		},
 		PacketConnConfigs: []turn.PacketConnConfig{
-			{PacketConn: udpListener, RelayAddressGenerator: relayGen},
+			{PacketConn: udpListener, RelayAddressGenerator: newRelayGenerator(detectRelayIP)},
 		},
 	})
 	if err != nil {
@@ -96,22 +79,58 @@ func Port() (int, error) {
 	return defaultPort, nil
 }
 
-// resolveRelayIP determines the IP the TURN server should advertise as its
-// relay address. Preference order:
-//  1. TURN_PUBLIC_IP env override (operator escape hatch)
-//  2. A Tailscale CGNAT address (100.64.0.0/10) on any interface — the
-//     reachable address in the Docker + Tailscale sidecar deployment
-//  3. The first global-unicast non-loopback IPv4 (bare-metal / native install)
-//
-// Returns nil if nothing suitable is found.
-func resolveRelayIP() net.IP {
+func newRelayGenerator(detect func() net.IP) turn.RelayAddressGenerator {
+	const bind = "0.0.0.0"
 	if env := os.Getenv("TURN_PUBLIC_IP"); env != "" {
 		if ip := net.ParseIP(env); ip != nil {
-			return ip
+			log.Printf("TURN relay address: %s", ip)
+			return &turn.RelayAddressGeneratorStatic{Address: bind, RelayAddress: ip}
 		}
 		log.Printf("WARNING: TURN_PUBLIC_IP=%q is not a valid IP, ignoring", env)
 	}
+	return &dynamicRelayGenerator{
+		RelayAddressGeneratorNone: turn.RelayAddressGeneratorNone{Address: bind},
+		detect:                    detect,
+	}
+}
 
+// The Tailscale interface can appear after startup or return with a different
+// address. Reuse Pion's validated transport, but choose the advertised address
+// for each allocation independently. Existing relays keep their original IP.
+type dynamicRelayGenerator struct {
+	turn.RelayAddressGeneratorNone
+	detect func() net.IP
+}
+
+func (g *dynamicRelayGenerator) current() (*turn.RelayAddressGeneratorStatic, error) {
+	ip := g.detect()
+	if ip == nil {
+		// Reject just this allocation instead of advertising the wildcard
+		// listener address. The next request will try discovery again.
+		return nil, fmt.Errorf("no reachable TURN relay IP found; check interfaces or set TURN_PUBLIC_IP")
+	}
+	return &turn.RelayAddressGeneratorStatic{Address: g.Address, Net: g.Net, RelayAddress: ip}, nil
+}
+
+func (g *dynamicRelayGenerator) AllocatePacketConn(c turn.AllocateListenerConfig) (net.PacketConn, net.Addr, error) {
+	relay, err := g.current()
+	if err != nil {
+		return nil, nil, err
+	}
+	return relay.AllocatePacketConn(c)
+}
+
+func (g *dynamicRelayGenerator) AllocateListener(c turn.AllocateListenerConfig) (net.Listener, net.Addr, error) {
+	relay, err := g.current()
+	if err != nil {
+		return nil, nil, err
+	}
+	return relay.AllocateListener(c)
+}
+
+// Prefer a Tailscale IPv4 over any LAN or Docker address. Keep the first
+// global-unicast IPv4 as a fallback for native installs without Tailscale.
+func detectRelayIP() net.IP {
 	_, tailscaleCGNAT, _ := net.ParseCIDR("100.64.0.0/10")
 
 	ifaces, err := net.Interfaces()

@@ -1,8 +1,8 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
-	import { page } from '$app/stores';
+	import { page } from '$app/state';
 	import { onMount } from 'svelte';
-	import { fetchTailscaleStatus } from '$lib/api';
+	import { fetchTailscaleStatus } from '#lib/api.ts';
 
 	type DetectionState = 'loading' | 'polling' | 'detected' | 'authenticated' | 'error';
 	type Platform = 'mac' | 'windows' | 'linux' | 'ios' | 'android' | 'unknown';
@@ -13,7 +13,7 @@
 	let showSetup = $state(false);
 	let userPlatform: Platform = $state('unknown');
 
-	const reason = $derived(new URL($page.url).searchParams.get('reason'));
+	const reason = $derived(page.url.searchParams.get('reason'));
 
 	function detectPlatform(): Platform {
 		const ua = navigator.userAgent.toLowerCase();
@@ -50,7 +50,7 @@
 				detection = 'authenticated';
 				stopPolling();
 				setTimeout(() => {
-					goto('/', { replaceState: true });
+					goto('/', { replace: true });
 				}, 1200);
 				return true;
 			} else if (status.on_tailscale) {
@@ -262,16 +262,18 @@
 	.login-page {
 		flex: 1;
 		display: flex;
-		align-items: center;
-		justify-content: center;
-		min-height: 100vh;
+		height: 100vh;
+		height: 100dvh;
+		overflow-y: auto;
 		background: var(--bg-primary);
-		padding: 24px;
+		padding: max(24px, var(--safe-top)) max(24px, var(--safe-right)) max(24px, var(--safe-bottom)) max(24px, var(--safe-left));
 	}
 
 	.login-card {
 		width: 100%;
 		max-width: 440px;
+		/* Centred, but still scrolls from the top when taller than the screen. */
+		margin: auto;
 		display: flex;
 		flex-direction: column;
 		align-items: center;

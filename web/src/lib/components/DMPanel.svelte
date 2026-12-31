@@ -1,10 +1,10 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
-	import type { DMChannelView, User } from '$lib/types';
-	import { listDMs, closeDM, listBlocks, unblockUser, avatarSrc } from '$lib/api';
-	import { subscribeDMEvents } from '$lib/ws';
-	import { applyBlockState } from '$lib/blocks';
+	import type { DMChannelView, User } from '#lib/types.ts';
+	import { listDMs, closeDM, listBlocks, unblockUser, avatarSrc } from '#lib/api.ts';
+	import { subscribeAppEvents } from '#lib/ws.ts';
+	import { applyBlockState } from '#lib/blocks.ts';
 
 	let { onclose }: { onclose: () => void } = $props();
 
@@ -33,16 +33,18 @@
 		return `${days}d ago`;
 	}
 
+	let loadId = 0;
 	async function load() {
-		loading = true;
+		const id = ++loadId;
 		try {
 			const [dmList, blockList] = await Promise.all([listDMs(), listBlocks()]);
+			if (id !== loadId) return;
 			dms = sortDMs(dmList);
 			blocks = blockList;
 		} catch (e) {
 			console.error('Failed to load DMs/blocks:', e);
 		} finally {
-			loading = false;
+			if (id === loadId) loading = false;
 		}
 	}
 
@@ -72,17 +74,10 @@
 
 	onMount(() => {
 		load();
-		return subscribeDMEvents((event) => {
-			if (event.type === 'dm_opened') {
-				const newDM: DMChannelView = {
-					channel: event.channel,
-					other_user: event.opener,
-					last_message_at: null,
-					can_message: event.can_message
-				};
-				if (!dms.some(d => d.channel.id === event.channel.id)) {
-					dms = sortDMs([newDM, ...dms]);
-				}
+		return subscribeAppEvents((event) => {
+			if (event.type === 'sync' || event.type === 'dm_opened' || event.type === 'dm_changed' ||
+				(event.type === 'channel_activity' && dms.some(d => d.channel.id === event.channel_id))) {
+				void load();
 			}
 		});
 	});

@@ -1,10 +1,8 @@
-// Bump this whenever the caching strategy changes — `activate` purges any
-// cache whose name differs, so a bump invalidates stale precaches.
-const CACHE_NAME = 'discard-v2';
+// Only remove Discard's old caches. Other apps can share this origin.
+const CACHE_NAME = 'discard-v4';
 
 // Only content-hashed, immutable build assets are safe to serve cache-first.
-// HTML and API responses must stay network-first or the app pins itself to a
-// stale bundle across deploys.
+// HTML must stay network-first so an update loads the current bundle.
 const IMMUTABLE_PREFIX = '/_app/immutable/';
 
 self.addEventListener('install', (event) => {
@@ -17,7 +15,7 @@ self.addEventListener('activate', (event) => {
     event.waitUntil(
         Promise.all([
             caches.keys().then((keys) =>
-                Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
+                Promise.all(keys.filter((k) => /^discard-v\d+$/.test(k) && k !== CACHE_NAME).map((k) => caches.delete(k)))
             ),
             self.clients.claim()
         ])
@@ -40,12 +38,14 @@ self.addEventListener('fetch', (event) => {
     if (request.method !== 'GET') return;
 
     const url = new URL(request.url);
+    // Never cache or restore private responses, attachments or external media.
+    if (url.origin !== self.location.origin || /^\/(api|uploads)(\/|$)/.test(url.pathname)) return;
 
     // Immutable hashed assets: cache-first (filename changes on every build,
     // so a cached entry is never stale).
     if (url.pathname.startsWith(IMMUTABLE_PREFIX)) {
         event.respondWith(
-            caches.match(request).then(
+            caches.match(request, { cacheName: CACHE_NAME }).then(
                 (cached) =>
                     cached ||
                     fetch(request).then((response) => {
@@ -57,7 +57,7 @@ self.addEventListener('fetch', (event) => {
         return;
     }
 
-    // Everything else (HTML navigations, /api/ GETs, manifest, icons):
+    // Everything else (HTML navigations, manifest, icons):
     // network-first so a deploy is picked up immediately; fall back to cache
     // only when offline.
     event.respondWith(
@@ -66,6 +66,6 @@ self.addEventListener('fetch', (event) => {
                 putIfGet(request, response);
                 return response;
             })
-            .catch(() => caches.match(request))
+            .catch(() => caches.match(request, { cacheName: CACHE_NAME }))
     );
 });
