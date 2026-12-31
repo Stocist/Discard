@@ -98,4 +98,19 @@
 	.dismiss-btn:hover {
 		color: var(--text-primary);
 	}
+
+	/* Below the chat header, so it does not cover the message box. */
+	@media (max-width: 768px) {
+		.install-banner {
+			top: calc(60px + var(--safe-top));
+			bottom: auto;
+			z-index: 30;
+			width: max-content;
+			max-width: calc(100vw - 16px);
+		}
+
+		.install-text {
+			white-space: normal;
+		}
+	}
 </style>

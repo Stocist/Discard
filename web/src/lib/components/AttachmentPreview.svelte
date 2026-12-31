@@ -1,5 +1,5 @@
 <script lang="ts">
-	import type { Attachment } from '$lib/types';
+	import type { Attachment } from '#lib/types.ts';
 	import ImageLightbox from './ImageLightbox.svelte';
 
 	let { attachments }: {

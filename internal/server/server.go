@@ -26,7 +26,7 @@ import (
 var upgrader = gorillaWs.Upgrader{
 	ReadBufferSize:  1024,
 	WriteBufferSize: 1024,
-	CheckOrigin:     func(r *http.Request) bool { return true },
+	CheckOrigin:     allowedBrowserOrigin,
 }
 
 type Server struct {
@@ -45,9 +45,13 @@ func NewServer(db *sql.DB, hub *ws.Hub, voiceMgr ws.VoiceHandler, turnSecret str
 		uploadDir = "./uploads"
 	}
 	blockRepo := &database.BlockRepo{DB: db}
+	hub.SetChannelAudience((&database.ChannelRepo{DB: db}).ListMemberIDs)
 	hub.SetPresenceVisibilityChecker(func(ctx context.Context, viewerID, subjectID uuid.UUID) (bool, error) {
 		blocked, err := blockRepo.IsBlocked(ctx, viewerID, subjectID)
-		return !blocked, err
+		if blocked || err != nil || viewerID == subjectID {
+			return !blocked, err
+		}
+		return (&database.ServerMemberRepo{DB: db}).ShareServer(ctx, viewerID, subjectID)
 	})
 	return &Server{
 		db:         db,
@@ -66,7 +70,7 @@ func (s *Server) Router() *http.ServeMux {
 func (s *Server) SetupRoutes() {
 	authed := auth.Middleware(&database.UserRepo{DB: s.db})
 	a := func(pattern string, h http.HandlerFunc) {
-		s.router.Handle(pattern, authed(h))
+		s.router.Handle(pattern, protectBrowserRequests(authed(h)))
 	}
 
 	// Public (no auth required)
@@ -118,17 +122,8 @@ func (s *Server) SetupRoutes() {
 	a("PUT /api/channels/{id}/read", s.handleMarkRead)
 	a("GET /api/servers/{id}/unread", s.handleUnreadCounts)
 
-	// Uploads — static file server. Directory paths are refused: file names
-	// are random IDs and this route is not behind auth, so a listing would let
-	// any visitor enumerate and download every attachment.
-	uploads := http.StripPrefix("/uploads/", http.FileServer(http.Dir(s.uploadDir)))
-	s.router.HandleFunc("GET /uploads/", func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/") {
-			http.NotFound(w, r)
-			return
-		}
-		uploads.ServeHTTP(w, r)
-	})
+	// Uploads require the same identity and membership as their parent.
+	a("GET /uploads/{path...}", s.handleUpload)
 
 	// TURN
 	a("GET /api/turn/credentials", s.handleTurnCredentials)
@@ -185,6 +180,22 @@ func (s *Server) handleTailscaleStatus(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// Voice is available only in a server's voice channels. The normal chat
+// membership check also admits text channels and direct conversations.
+func (s *Server) canJoinVoice(ctx context.Context, userID, channelID uuid.UUID) (bool, error) {
+	ch, err := (&database.ChannelRepo{DB: s.db}).GetChannelByID(ctx, channelID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if ch.ServerID == nil || ch.Type != "voice" {
+		return false, nil
+	}
+	return (&database.ServerMemberRepo{DB: s.db}).IsMember(ctx, userID, *ch.ServerID)
+}
+
 func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	user := auth.UserFromContext(r.Context())
 	if user == nil {
@@ -206,7 +217,7 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			Content:   content,
 		}
 		if err := msgRepo.Create(ctx, msg); err != nil {
-			if errors.Is(err, database.ErrBlocked) {
+			if errors.Is(err, database.ErrBlocked) || errors.Is(err, database.ErrNotMember) {
 				return nil, ws.ErrMessageForbidden
 			}
 			return nil, err
@@ -244,6 +255,8 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	}
 
 	client := ws.NewClient(conn, user.ID, handler, checker)
+	client.CheckVoiceMembership = s.canJoinVoice
+	client.Device = ws.DeviceLabel(r.UserAgent())
 	client.CanSendMessage = messageChecker
 	if user.DisplayName != nil {
 		client.Username = *user.DisplayName

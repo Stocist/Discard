@@ -1,12 +1,14 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
-	import type { Server } from '$lib/types';
+	import { getContext, onMount } from 'svelte';
+	import type { Server } from '#lib/types.ts';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
-	import { listServers, createServer, fetchMe, deleteServer, joinServer } from '$lib/api';
-	import { subscribeServerEvents } from '$lib/ws';
+	import { listServers, createServer, fetchMe, deleteServer, joinServer } from '#lib/api.ts';
+	import { subscribeAppEvents } from '#lib/ws.ts';
 	import ContextMenu from './ContextMenu.svelte';
 	import DMPanel from './DMPanel.svelte';
+
+	const mobileSidebar = getContext<{ open: boolean; close: () => void } | undefined>('mobileSidebar');
 
 	let servers = $state<Server[]>([]);
 	let showDMs = $state(false);
@@ -21,9 +23,21 @@
 
 	const currentServerId = $derived(page.params?.serverId ?? '');
 
+	let request = 0;
+	function upsertServer(server: Server) {
+		const known = servers.some(s => s.id === server.id);
+		servers = known ? servers.map(s => s.id === server.id ? { ...s, ...server } : s) : [...servers, server];
+	}
+
 	async function loadServers() {
+		const id = ++request;
 		try {
-			servers = await listServers();
+			const next = await listServers();
+			if (id !== request) return;
+			servers = next;
+			if (currentServerId && !next.some(s => s.id === currentServerId)) {
+				void goto('/', { replace: true });
+			}
 		} catch (e) {
 			console.error('Failed to load servers:', e);
 		}
@@ -34,7 +48,7 @@
 		loading = true;
 		try {
 			const server = await createServer(newServerName.trim());
-			servers = [...servers, server];
+			upsertServer(server);
 			showCreateModal = false;
 			newServerName = '';
 			goto(`/servers/${server.id}`);
@@ -52,7 +66,7 @@
 		joinError = '';
 		try {
 			const server = await joinServer(code);
-			servers = [...servers, server];
+			upsertServer(server);
 			showJoinModal = false;
 			joinCode = '';
 			goto(`/servers/${server.id}`);
@@ -71,24 +85,24 @@
 	}
 
 	$effect(() => {
-		loadServers();
-	});
-
-	$effect(() => {
 		fetchMe().then(u => { currentUserId = u.id; }).catch(() => {});
 	});
 
 	onMount(() => {
-		return subscribeServerEvents((event) => {
-			if (event.type === 'server_update') {
-				servers = servers.map(s => s.id === event.server.id ? event.server : s);
+		void loadServers();
+		const unsubscribe = subscribeAppEvents((event) => {
+			if (event.type === 'server_create' || event.type === 'server_update') {
+				upsertServer(event.server);
 			} else if (event.type === 'server_delete') {
 				servers = servers.filter(s => s.id !== event.server_id);
-				if (currentServerId === event.server_id) {
-					goto('/');
-				}
+				if (currentServerId === event.server_id) void goto('/', { replace: true });
+			} else if (event.type !== 'sync' && event.type !== 'member_left') {
+				return;
 			}
+			// Supersede any list request that started before this mutation.
+			void loadServers();
 		});
+		return () => { request++; unsubscribe(); };
 	});
 
 	// Server context menu
@@ -140,7 +154,7 @@
 
 <svelte:window onkeydown={handleGlobalKeydown} />
 
-<nav class="server-bar">
+<nav class="server-bar" class:open={mobileSidebar?.open}>
 	<button class="server-icon dm-btn" title="Direct Messages" onclick={() => (showDMs = true)}>
 		<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
 			<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
@@ -455,5 +469,38 @@
 	.join-input {
 		font-family: monospace;
 		letter-spacing: 0.05em;
+	}
+
+	/* Only the bar slides. A transformed parent would trap the fixed dialogs
+	   inside the 72px bar. */
+	@media (max-width: 768px) {
+		.server-bar {
+			position: fixed;
+			top: 0;
+			left: 0;
+			bottom: 0;
+			z-index: 50;
+			width: var(--bar-width);
+			padding-left: var(--safe-left);
+			padding-top: calc(12px + var(--safe-top));
+			padding-bottom: calc(12px + var(--safe-bottom));
+			transform: translateX(-100%);
+			transition: transform 0.2s ease;
+		}
+
+		.server-bar.open {
+			transform: translateX(0);
+		}
+
+		/* Keep Create and Join in reach when the server list grows. */
+		.servers {
+			width: 100%;
+			overflow-y: auto;
+			overscroll-behavior: contain;
+		}
+
+		.server-icon, .separator {
+			flex-shrink: 0;
+		}
 	}
 </style>

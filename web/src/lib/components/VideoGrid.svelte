@@ -1,6 +1,6 @@
 <script lang="ts">
-	import { subscribeCameraState, getCameraParticipants, isCameraOn, getLocalCameraStream } from '$lib/voice';
-	import type { VoiceParticipant } from '$lib/voice';
+	import { subscribeCameraState, getCameraParticipants, isCameraOn, getLocalCameraStream } from '#lib/voice.ts';
+	import type { VoiceParticipant } from '#lib/voice.ts';
 
 	let { participants, localUserId }: {
 		participants: VoiceParticipant[];
@@ -67,7 +67,8 @@
 		return 'grid-many';
 	});
 
-	// Bind streams to video elements
+	// Video tracks have no audio. Keep every tile muted for autoplay;
+	// the separate voice audio element handles playback and deafen.
 	function bindVideo(node: HTMLVideoElement, stream: MediaStream) {
 		node.srcObject = stream;
 		node.play().catch(() => {});
@@ -94,7 +95,7 @@
 					class:mirrored={entry.isLocal}
 					autoplay
 					playsinline
-					muted={entry.isLocal}
+					muted
 					use:bindVideo={entry.stream}
 				></video>
 				<span class="video-username">{entry.isLocal ? 'You' : entry.username}</span>

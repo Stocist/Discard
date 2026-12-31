@@ -141,7 +141,13 @@ systemctl enable --now postgresql > /dev/null 2>&1
 if sudo -u postgres psql -tAc "SELECT 1 FROM pg_roles WHERE rolname='${DB_USER}'" | grep -q 1; then
     ok "Postgres user '${DB_USER}' already exists."
 else
-    sudo -u postgres psql -c "CREATE USER ${DB_USER} WITH PASSWORD '${DB_PASS}';" > /dev/null
+    # Let psql quote the raw value as a SQL literal without putting the
+    # password in process arguments or interpolating it into SQL.
+    DISCARD_DB_PASS="${DB_PASS}" sudo --preserve-env=DISCARD_DB_PASS -u postgres \
+        psql -X -v ON_ERROR_STOP=1 -v role="${DB_USER}" > /dev/null <<'SQL'
+\getenv password DISCARD_DB_PASS
+CREATE USER :"role" WITH PASSWORD :'password';
+SQL
     ok "Postgres user '${DB_USER}' created."
 fi
 
@@ -178,40 +184,46 @@ ok "Frontend built."
 info "Building Go binary..."
 cd "${REPO_DIR}"
 export PATH=$PATH:/usr/local/go/bin
-CGO_ENABLED=0 go build -o discard ./cmd/discard
+CGO_ENABLED=0 go build -overlay web/.svelte-kit/go-overlay.json -o discard ./cmd/discard
 ok "Binary built: ${REPO_DIR}/discard"
 
 # ─── Install ─────────────────────────────────────────────────────────────────
 
 info "Installing to ${INSTALL_DIR}..."
-mkdir -p "${INSTALL_DIR}"
-cp "${REPO_DIR}/discard" "${INSTALL_DIR}/discard"
-chmod +x "${INSTALL_DIR}/discard"
-
-mkdir -p "${UPLOAD_DIR}"
-chown -R "${SERVICE_USER}:${SERVICE_USER}" "${INSTALL_DIR}" "${UPLOAD_DIR}"
+# systemd reads the environment file as root. The service only needs
+# write access to uploads, never to the binary or its parent directory.
+[[ ! -L "${INSTALL_DIR}" && ! -L "${UPLOAD_DIR}" ]] || fail "Refusing a symlinked install or upload directory."
+install -d -o root -g root -m 0755 "${INSTALL_DIR}"
+install -o root -g root -m 0755 "${REPO_DIR}/discard" "${INSTALL_DIR}/discard"
+install -d -o "${SERVICE_USER}" -g "${SERVICE_USER}" -m 0750 "${UPLOAD_DIR}"
 ok "Installed."
 
 # ─── Environment file ───────────────────────────────────────────────────────
 
 ENV_FILE="${INSTALL_DIR}/discard.env"
 
-if [[ -f "${ENV_FILE}" ]]; then
+[[ ! -L "${ENV_FILE}" ]] || fail "Refusing a symlinked environment file."
+if [[ -e "${ENV_FILE}" ]]; then
+    [[ -f "${ENV_FILE}" && "$(stat -c %h "${ENV_FILE}")" == 1 ]] || fail "Expected a regular environment file with one link."
+    chown root:root "${ENV_FILE}"
+    chmod 600 "${ENV_FILE}"
     warn "Environment file already exists: ${ENV_FILE} (not overwriting)."
+    info "Check that any custom password in DATABASE_URL is percent-encoded (see README)."
     if ! grep -q '^TURN_SECRET=' "${ENV_FILE}"; then
         printf '\nTURN_SECRET=%s\n' "${TURN_SECRET}" >> "${ENV_FILE}"
-        chmod 600 "${ENV_FILE}"
         ok "Added a persistent TURN secret to the existing environment file."
     fi
 else
+    # pgx consumes a URI here. Encode the password once, including literal
+    # plus signs, percent signs and delimiters such as @ and #.
+    DB_PASS_URL="$(printf '%s' "${DB_PASS}" | node -p "encodeURIComponent(require('node:fs').readFileSync(0, 'utf8')).replace(/'/g, '%27')")"
+    install -o root -g root -m 0600 /dev/null "${ENV_FILE}"
     cat > "${ENV_FILE}" <<EOF
-DATABASE_URL=postgres://${DB_USER}:${DB_PASS}@localhost:5432/${DB_NAME}?sslmode=disable
+DATABASE_URL=postgres://${DB_USER}:${DB_PASS_URL}@localhost:5432/${DB_NAME}?sslmode=disable
 UPLOAD_DIR=${UPLOAD_DIR}
 PORT=${PORT}
 TURN_SECRET=${TURN_SECRET}
 EOF
-    chown "${SERVICE_USER}:${SERVICE_USER}" "${ENV_FILE}"
-    chmod 600 "${ENV_FILE}"
     ok "Environment file written: ${ENV_FILE}"
 fi
 
@@ -229,6 +241,7 @@ Requires=postgresql.service
 [Service]
 Type=simple
 User=${SERVICE_USER}
+UMask=0027
 WorkingDirectory=${INSTALL_DIR}
 EnvironmentFile=${ENV_FILE}
 ExecStart=${INSTALL_DIR}/discard

@@ -1,11 +1,15 @@
 <script lang="ts">
-	import { toggleMute, toggleDeafen, leaveVoice, isMuted, isDeafened, isSelfSpeaking, getParticipants, subscribeVoice, getVoiceChannelId, startMicTest, getVoiceError, subscribeVoiceError, startScreenShare, stopScreenShare, isScreenSharing, subscribeScreenShare, getScreenSharerUserId, startCamera, stopCamera, isCameraOn, subscribeCameraState } from '$lib/voice';
-	import type { VoiceParticipant } from '$lib/voice';
-	import { avatarSrc } from '$lib/api';
+	import { onDestroy } from 'svelte';
+	import type { ShareAudio } from '#lib/streamAudio.ts';
+	import type { ShareResolution, StreamMode } from '#lib/streamQuality.ts';
+	import { currentShareOptions, isPickingScreen, localShareAudio, toggleShareAudio } from '#lib/voice.ts';
+	import { isVoiceConnected, toggleMute, toggleDeafen, leaveVoice, isMuted, isDeafened, isSelfSpeaking, getParticipants, subscribeVoice, getVoiceChannelId, startMicTest, getVoiceError, subscribeVoiceError, startScreenShare, stopScreenShare, isScreenSharing, subscribeScreenShare, getScreenSharerUserId, startCamera, stopCamera, isCameraOn, subscribeCameraState } from '#lib/voice.ts';
+	import type { VoiceParticipant } from '#lib/voice.ts';
+	import { avatarSrc } from '#lib/api.ts';
 	import VideoGrid from './VideoGrid.svelte';
+	import ShareScreenDialog from './ShareScreenDialog.svelte';
 
-	let { ws, channelName, userId }: {
-		ws: WebSocket | undefined;
+	let { channelName, userId }: {
 		channelName: string;
 		userId: string;
 	} = $props();
@@ -21,6 +25,7 @@
 		return subscribeVoiceError((msg) => { voiceError = msg; });
 	});
 
+	const connected = $derived.by(() => { voiceState; return isVoiceConnected(); });
 	const muted = $derived.by(() => { voiceState; return isMuted(); });
 	const deafened = $derived.by(() => { voiceState; return isDeafened(); });
 	const speaking = $derived.by(() => { voiceState; return isSelfSpeaking(); });
@@ -31,11 +36,11 @@
 	});
 
 	function handleMute() {
-		if (ws) toggleMute(ws);
+		toggleMute();
 	}
 
 	function handleDeafen() {
-		if (ws) toggleDeafen(ws);
+		toggleDeafen();
 	}
 
 	let micTesting = $state(false);
@@ -52,9 +57,11 @@
 		micTestError = null;
 		try {
 			micTesting = true;
-			micTestCleanup = await startMicTest((level) => {
+			const cleanup = await startMicTest((level) => {
 				micLevel = level;
 			});
+			if (micTesting) micTestCleanup = cleanup;
+			else cleanup();
 		} catch (e) {
 			micTesting = false;
 			micTestError = e instanceof Error ? e.message : 'Failed to access mic';
@@ -70,24 +77,37 @@
 		micLevel = 0;
 	}
 
+	onDestroy(stopMicTest);
+
 	// Screen share state
 	const canScreenShare = typeof navigator !== 'undefined' && !!navigator.mediaDevices?.getDisplayMedia;
 	let screenShareState = $state(0);
-	let selectedResolution = $state('auto');
+	let selectedResolution = $state<ShareResolution>(currentShareOptions()?.resolution ?? 'auto');
+	let mode = $state<StreamMode>(currentShareOptions()?.mode ?? 'motion');
+	let sound = $state<ShareAudio>(currentShareOptions()?.audio ?? 'tab');
+	const picking = $derived.by(() => { screenShareState; return isPickingScreen(); });
+	const soundState = $derived.by(() => { screenShareState; return localShareAudio(); });
 	$effect(() => {
 		return subscribeScreenShare(() => { screenShareState++; });
 	});
 	const sharing = $derived.by(() => { screenShareState; return isScreenSharing(); });
 	const someoneSharing = $derived.by(() => { screenShareState; return getScreenSharerUserId() !== null; });
 
-	function handleScreenShare() {
-		if (!ws) return;
-		if (sharing) {
-			stopScreenShare(ws);
-		} else {
-			const res = selectedResolution === 'auto' ? undefined : selectedResolution;
-			startScreenShare(ws, res);
-		}
+	let configuring = $state(false);
+	const canStart = $derived(canScreenShare && connected && !someoneSharing && !sharing && !picking);
+
+	$effect(() => {
+		if (!canStart) configuring = false;
+	});
+
+	function chooseScreen(resolution: ShareResolution, streamMode: StreamMode, audio: ShareAudio) {
+		configuring = false;
+		if (!canStart) return;
+		selectedResolution = resolution;
+		mode = streamMode;
+		sound = audio;
+		// Keep the browser picker in the same user gesture.
+		void startScreenShare(resolution, streamMode, audio);
 	}
 
 	// Camera state
@@ -103,23 +123,22 @@
 	});
 
 	function handleCamera() {
-		if (!ws) return;
 		if (cameraActive) {
-			stopCamera(ws);
+			stopCamera();
 		} else {
-			startCamera(ws);
+			startCamera();
 		}
 	}
 
 	function handleDisconnect() {
 		stopMicTest();
-		if (ws) leaveVoice(ws);
+		leaveVoice();
 	}
 </script>
 
 <div class="voice-panel">
 	<div class="voice-info">
-		<span class="voice-label">Voice Connected</span>
+		<span class="voice-label">{connected ? 'Voice Connected' : 'Connecting…'}</span>
 		<span class="voice-channel">{channelName}</span>
 	</div>
 	{#if anyCameraOn}
@@ -164,20 +183,27 @@
 	{#if micTestError}
 		<div class="voice-error">{micTestError}</div>
 	{/if}
-	{#if canScreenShare}
-		<div class="screen-share-row">
-			<select class="resolution-select" bind:value={selectedResolution} disabled={sharing}>
-				<option value="auto">Auto</option>
-				<option value="720p">720p</option>
-				<option value="1080p">1080p</option>
-				<option value="4k">4K</option>
-			</select>
+	{#if sharing}
+		<div class="stream-summary">
+			<span>{mode === 'text' ? 'Text' : 'Motion'} · {selectedResolution === 'auto' ? 'Auto' : selectedResolution === '4k' ? '4K' : selectedResolution}</span>
+			{#if soundState === 'none'}
+				<span>Video only</span>
+			{:else}
+				<button class="share-sound" class:live={soundState === 'live'} onclick={toggleShareAudio}
+					title={soundState === 'muted' ? 'Resume shared audio' : 'Mute shared audio'}>
+					{soundState === 'live' ? 'Sharing audio' : soundState === 'muted' ? 'Audio muted' : 'Audio paused'}
+				</button>
+			{/if}
 		</div>
+		{#if sound !== 'off' && soundState === 'none'}
+			<p class="share-hint" role="status">No audio was captured. Choose a supported source with sound enabled to share audio.</p>
+		{/if}
 	{/if}
 	<div class="voice-controls">
 		<button
 			class="voice-btn"
 			class:active={cameraActive}
+			disabled={!connected && !cameraActive}
 			title={cameraActive ? 'Turn Off Camera' : 'Turn On Camera'}
 			onclick={handleCamera}
 		>
@@ -196,8 +222,9 @@
 				class="voice-btn"
 				class:active={sharing}
 				title={sharing ? 'Stop Sharing' : (!canScreenShare ? 'Screen sharing not supported' : (someoneSharing ? 'Someone is sharing' : 'Share Screen'))}
-				onclick={handleScreenShare}
-				disabled={!canScreenShare || (!sharing && someoneSharing)}
+				aria-haspopup={sharing ? undefined : 'dialog'}
+				onclick={() => sharing ? stopScreenShare() : (configuring = true)}
+				disabled={!sharing && !canStart}
 			>
 				<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
 					<path d="M21 3H3c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h7v2H8v2h8v-2h-2v-2h7c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm0 14H3V5h18v12z"/>
@@ -249,8 +276,21 @@
 	</div>
 </div>
 
+{#if configuring && canStart}
+	<ShareScreenDialog
+		resolution={selectedResolution}
+		{mode}
+		{sound}
+		onchoose={chooseScreen}
+		onclose={() => configuring = false}
+	/>
+{/if}
+
 <style>
 	.voice-panel {
+		max-height: 58dvh;
+		overflow-y: auto;
+		flex-shrink: 0;
 		background: var(--bg-primary);
 		border-top: 1px solid var(--border);
 		padding: 8px 12px;
@@ -431,27 +471,23 @@
 		transition: width 0.05s linear;
 	}
 
-	.screen-share-row {
+	.stream-summary {
+		font-size: 12px;
+		color: var(--text-muted);
+		justify-content: space-between;
 		display: flex;
 		align-items: center;
 		gap: 6px;
 		margin-bottom: 6px;
 	}
 
-	.resolution-select {
-		flex: 1;
-		font-size: 11px;
-		padding: 3px 6px;
-		border-radius: 4px;
+	.share-sound {
+		padding: 5px 7px;
+		color: var(--text-primary);
 		background: var(--bg-tertiary);
-		color: var(--text-muted);
-		border: 1px solid var(--border);
-		cursor: pointer;
-		appearance: auto;
+		border-radius: 4px;
+		font-size: 12px;
 	}
-
-	.resolution-select:disabled {
-		opacity: 0.4;
-		cursor: not-allowed;
-	}
+	.share-sound.live { color: var(--accent-hover); }
+	.share-hint { font-size: 11px; color: var(--text-muted); margin: 0 0 8px; line-height: 1.35; }
 </style>

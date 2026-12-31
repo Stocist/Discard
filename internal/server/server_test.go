@@ -35,12 +35,15 @@ func newTestServer(t *testing.T) (*Server, sqlmock.Sqlmock, *ws.Hub, string) {
 	return srv, mock, hub, uploadDir
 }
 
-// Upload file names are random IDs and act as the only access control for the
-// file (the /uploads/ route is not behind auth). A directory listing would let
-// any visitor enumerate and download every attachment, including ones posted
-// in direct messages and in servers they are not a member of.
+// A signed-in user can only fetch a file associated with an accessible resource.
 func TestUploadsDoesNotListDirectories(t *testing.T) {
-	srv, _, _, uploadDir := newTestServer(t)
+	t.Setenv("DISCARD_DEV", "true")
+	srv, mock, _, uploadDir := newTestServer(t)
+	userID := uuid.New()
+	allow := func(path string, allowed bool) {
+		expectDevAuth(mock, "dev-local", userID, "alice")
+		mock.ExpectQuery("SELECT EXISTS").WithArgs(userID, path).WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(allowed))
+	}
 
 	relDir := filepath.Join("attachments", "2026", "12")
 	if err := os.MkdirAll(filepath.Join(uploadDir, relDir), 0o755); err != nil {
@@ -52,6 +55,7 @@ func TestUploadsDoesNotListDirectories(t *testing.T) {
 	}
 
 	for _, dir := range []string{"/uploads/", "/uploads/attachments/", "/uploads/attachments/2026/12/"} {
+		expectDevAuth(mock, "dev-local", userID, "alice")
 		rec := httptest.NewRecorder()
 		srv.Router().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, dir, nil))
 		if rec.Code != http.StatusNotFound {
@@ -62,17 +66,28 @@ func TestUploadsDoesNotListDirectories(t *testing.T) {
 		}
 	}
 
-	// A directory requested without the trailing slash only redirects to the
-	// (refused) slash form.
+	allow(relDir, false)
 	rec := httptest.NewRecorder()
 	srv.Router().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/uploads/attachments/2026/12", nil))
 	if rec.Code == http.StatusOK || strings.Contains(rec.Body.String(), fileName) {
 		t.Errorf("GET directory without slash: status = %d, body = %q", rec.Code, rec.Body.String())
 	}
 
-	// Fetching a file by its full path keeps working.
+	allow(filepath.Join(relDir, fileName), false)
 	rec = httptest.NewRecorder()
 	srv.Router().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/uploads/attachments/2026/12/"+fileName, nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("nonmember got %d", rec.Code)
+	}
+	allow(filepath.Join(relDir, fileName), true)
+	rec = httptest.NewRecorder()
+	srv.Router().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/uploads/attachments/2026/12/"+fileName, nil))
+	if rec.Header().Get("Cache-Control") != "private, no-store" {
+		t.Error("private file was cacheable")
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
 	if rec.Code != http.StatusOK || rec.Body.String() != "private attachment" {
 		t.Fatalf("GET file: status = %d, body = %q", rec.Code, rec.Body.String())
 	}
@@ -90,19 +105,17 @@ func expectDevAuth(mock sqlmock.Sqlmock, tailscaleID string, userID uuid.UUID, u
 		WillReturnResult(sqlmock.NewResult(0, 0))
 }
 
-// Server updates are broadcast to every connected client, whether or not they
-// are a member of that server. The invite code is what admits someone to a
-// server, so it must not be part of that broadcast.
+// Server updates should only carry the fields needed to render the sidebar.
 func TestServerUpdateBroadcastOmitsInviteCode(t *testing.T) {
 	t.Setenv("DISCARD_DEV", "true")
 	srv, mock, hub, _ := newTestServer(t)
 	mock.MatchExpectationsInOrder(false)
 	go hub.Run()
 
-	ownerID, bystanderID, serverID := uuid.New(), uuid.New(), uuid.New()
+	ownerID, memberID, serverID := uuid.New(), uuid.New(), uuid.New()
 	const inviteCode = "s3cr3tinvitec0de"
-	// The bystander's WebSocket: auth, then the presence broadcast when it connects.
-	expectDevAuth(mock, "dev-local-1", bystanderID, "alice")
+	// The member's WebSocket: auth, then the presence broadcast when it connects.
+	expectDevAuth(mock, "dev-local-1", memberID, "alice")
 	mock.ExpectQuery("FROM user_blocks").
 		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 	// The owner's PUT: auth, ownership lookup, update.
@@ -111,11 +124,12 @@ func TestServerUpdateBroadcastOmitsInviteCode(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows(serverColumns).AddRow(serverID, "Old name", nil, ownerID, inviteCode, time.Now()))
 	mock.ExpectQuery("UPDATE servers SET name").
 		WillReturnRows(sqlmock.NewRows(serverColumns).AddRow(serverID, "New name", nil, ownerID, inviteCode, time.Now()))
+	expectMemberIDs(mock, serverID, ownerID, memberID)
 
 	httpServer := httptest.NewServer(srv.Router())
 	defer httpServer.Close()
 
-	// A second user, who has nothing to do with the server, is online.
+	// Another server member is online.
 	wsURL := "ws" + strings.TrimPrefix(httpServer.URL, "http") + "/api/ws"
 	conn, _, err := gorillaWs.DefaultDialer.Dial(wsURL, http.Header{"Cookie": {"dev_user=1"}})
 	if err != nil {
@@ -148,8 +162,8 @@ func TestServerUpdateBroadcastOmitsInviteCode(t *testing.T) {
 	}
 
 	event := readEvent(t, conn, "server_update")
-	if strings.Contains(event, inviteCode) {
-		t.Fatalf("server_update broadcast leaks the invite code to every connected client: %s", event)
+	if strings.Contains(event, inviteCode) || strings.Contains(event, "invite_code") {
+		t.Fatalf("server_update broadcast leaks the invite code: %s", event)
 	}
 	if !strings.Contains(event, "New name") {
 		t.Fatalf("server_update broadcast lost the new name: %s", event)

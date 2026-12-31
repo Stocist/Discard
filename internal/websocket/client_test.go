@@ -48,16 +48,32 @@ func TestHandleChatMessageAllowsPermittedConversation(t *testing.T) {
 	}
 }
 
-// fakeVoice records voice_join requests that reach the voice subsystem.
+// fakeVoice records what reaches the voice subsystem, and answers as told.
 type fakeVoice struct {
 	VoiceHandler
-	joined []uuid.UUID
+	joined      []uuid.UUID
+	joinedCalls []string
+	callExists  bool // what Resume and InCall report
+	shareStops  bool // what StopScreenShare reports
 }
 
-func (f *fakeVoice) Join(channelID, _ uuid.UUID, _, _ string) (json.RawMessage, map[string]string, error) {
+func (f *fakeVoice) CurrentCall(uuid.UUID) (ActiveCall, bool) { return ActiveCall{}, false }
+
+func (f *fakeVoice) Join(channelID, _ uuid.UUID, callID, _, _ string) ([]byte, error) {
 	f.joined = append(f.joined, channelID)
-	return json.RawMessage(`{"type":"offer","sdp":""}`), map[string]string{}, nil
+	f.joinedCalls = append(f.joinedCalls, callID)
+	return json.Marshal(map[string]string{"type": "voice_offer", "channel_id": channelID.String(), "call_id": callID})
 }
+
+func (f *fakeVoice) Leave(_, _ uuid.UUID, _ string) {}
+
+func (f *fakeVoice) Resume(_, _ uuid.UUID, _ string) bool { return f.callExists }
+
+func (f *fakeVoice) SetSpeaking(_, _ uuid.UUID, _ string, _ bool) bool { return f.callExists }
+
+func (f *fakeVoice) InCall(_, _ uuid.UUID, _ string) bool { return f.callExists }
+
+func (f *fakeVoice) StopScreenShare(_, _ uuid.UUID, _ string) bool { return f.shareStops }
 
 func nextError(t *testing.T, client *Client) string {
 	t.Helper()

@@ -1,4 +1,5 @@
 import { expect, test, type Browser, type BrowserContext, type Page } from '@playwright/test';
+import { mediaContext } from './media';
 
 type VoiceStats = {
 	connectionState: string;
@@ -37,7 +38,6 @@ for (const relayOnly of [false, true]) {
 		await joinVoice(firstPage);
 		await expect.poll(() => voiceStats(firstPage), { timeout: 20_000 }).toMatchObject({ connectionState: 'connected' });
 		await expect.poll(() => voiceStats(firstPage).then((stats) => stats.outboundBytes)).toBeGreaterThan(0);
-		const firstBytesBeforeRenegotiation = (await voiceStats(firstPage)).outboundBytes;
 
 		await secondPage.goto(`/servers/${server.id}`);
 		await joinVoice(secondPage);
@@ -45,28 +45,32 @@ for (const relayOnly of [false, true]) {
 
 		await expect.poll(() => voiceStats(firstPage).then((stats) => stats.inboundBytes), { timeout: 20_000 }).toBeGreaterThan(0);
 		await expect.poll(() => voiceStats(secondPage).then((stats) => stats.inboundBytes), { timeout: 20_000 }).toBeGreaterThan(0);
-		await expect.poll(() => voiceStats(firstPage).then((stats) => stats.outboundBytes)).toBeGreaterThan(firstBytesBeforeRenegotiation);
-
-		if (relayOnly) {
-			await expect.poll(() => voiceStats(firstPage).then((stats) => stats.localCandidateTypes)).toContain('relay');
-			await expect.poll(() => voiceStats(secondPage).then((stats) => stats.localCandidateTypes)).toContain('relay');
+		// Sample *after* both participants have received audio. A positive
+		// total can otherwise come entirely from before renegotiation.
+		for (const page of [firstPage, secondPage]) {
+			const before = await voiceStats(page);
+			if (relayOnly) {
+				expect(before.configuration?.iceTransportPolicy).toBe('relay');
+				expect(before.localCandidateTypes).toContain('relay');
+			}
+			await expect.poll(() => voiceStats(page).then((stats) => stats.outboundBytes)).toBeGreaterThan(before.outboundBytes);
+			await expect.poll(() => voiceStats(page).then((stats) => stats.inboundBytes)).toBeGreaterThan(before.inboundBytes);
 		}
 
+		await firstPage.getByTitle('Disconnect').click();
+		await secondPage.getByTitle('Disconnect').click();
 		await first.close();
 		await second.close();
 	});
 }
 
 async function voiceContext(browser: Browser, devUser: number, relayOnly: boolean): Promise<BrowserContext> {
-	const context = await browser.newContext({
-		ignoreHTTPSErrors: true,
-		permissions: ['microphone']
-	});
+	const context = await mediaContext(browser);
 	await context.addInitScript(({ forceRelay, user }) => {
 		const NativePeerConnection = window.RTCPeerConnection;
 		class InstrumentedPeerConnection extends NativePeerConnection {
 			constructor(configuration: RTCConfiguration = {}) {
-				super({ ...configuration, ...(forceRelay ? { iceTransportPolicy: 'relay' as RTCIceTransportPolicy } : {}) });
+				super({ ...configuration, ...(forceRelay ? { iceTransportPolicy: 'relay' as const } : { iceServers: [] }) });
 				(window as unknown as { __discardPCs: RTCPeerConnection[] }).__discardPCs ??= [];
 				(window as unknown as { __discardPCs: RTCPeerConnection[] }).__discardPCs.push(this);
 				this.addEventListener('icecandidateerror', (event) => {

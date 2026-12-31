@@ -1,5 +1,6 @@
 <script lang="ts">
-	import { createMessage } from '$lib/api';
+	import { createMessage } from '#lib/api.ts';
+	import { getSessionContext, getTabValue, putTabValue } from '#lib/sessions.ts';
 	import FileUpload from './FileUpload.svelte';
 
 	let { channelId, channelName, onSend, disabled = false, isDM = false }: {
@@ -10,16 +11,27 @@
 		isDM?: boolean;
 	} = $props();
 
+	const account = getSessionContext();
+	const draftKey = $derived('discard:draft:' + account.userId + ':' + channelId);
 	let content = $state('');
+	let restored = $state(false);
 	let files = $state<File[]>([]);
 	let sending = $state(false);
 	let fileInput: HTMLInputElement | undefined = $state();
 
 	$effect(() => {
 		if (disabled) {
+			putTabValue(draftKey, '');
 			content = '';
 			files = [];
+		} else if (!restored) {
+			content = getTabValue(draftKey);
+			restored = true;
 		}
+	});
+
+	$effect(() => {
+		if (restored && !disabled) putTabValue(draftKey, content);
 	});
 
 	function handleKeydown(e: KeyboardEvent) {

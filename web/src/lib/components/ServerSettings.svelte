@@ -1,6 +1,6 @@
 <script lang="ts">
-	import type { Server } from '$lib/types';
-	import { updateServer, deleteServer, regenerateInviteCode } from '$lib/api';
+	import type { Server } from '#lib/types.ts';
+	import { updateServer, deleteServer, regenerateInviteCode } from '#lib/api.ts';
 	import ImageCropper from './ImageCropper.svelte';
 
 	let { server, onclose, ondelete, onsave }: {

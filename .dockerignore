@@ -12,3 +12,10 @@ docs/
 *.md
 !go.mod
 !go.sum
+
+web/.svelte-kit
+web/build
+web/test-results
+web/playwright-report
+/discard
+/main

@@ -1,6 +1,6 @@
 <script lang="ts">
-	import type { User } from '$lib/types';
-	import { updateMe } from '$lib/api';
+	import type { User } from '#lib/types.ts';
+	import { updateMe } from '#lib/api.ts';
 	import ImageCropper from './ImageCropper.svelte';
 
 	let { user, onclose, onsave }: {

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"log"
 	"net"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -23,7 +24,9 @@ type ParticipantState struct {
 	AvatarPath    string    `json:"avatar_path,omitempty"`
 	Muted         bool      `json:"muted"`
 	Deafened      bool      `json:"deafened"`
+	Speaking      bool      `json:"speaking"`
 	ScreenSharing bool      `json:"screen_sharing"`
+	ScreenAudio   bool      `json:"screen_audio"`
 	CameraOn      bool      `json:"camera_on"`
 }
 
@@ -31,17 +34,48 @@ type ParticipantState struct {
 type JoinResult struct {
 	SDP             json.RawMessage
 	TransceiverMIDs map[string]string // mic_audio, camera_video, screen_video, screen_audio → MID strings
+	OfferID         uint64            // the answer must name this offer, see HandleAnswer
+	// Message is the complete voice_offer event for the browser.
+	Message []byte
 }
+
+// SendToCallFunc delivers signalling to the one connection that holds a call.
+// A user can have the app open in several tabs or on several devices, and only
+// the one that joined may see the call's offers and network candidates.
+type SendToCallFunc func(userID uuid.UUID, callID string, data []byte)
+
+// Reasons a browser is given when the server ends its call (voice_ended).
+const (
+	// EndReasonReplaced: the same person joined a call from another tab or device.
+	EndReasonReplaced = "replaced"
+	// EndReasonConnectionLost: the call's media connection failed.
+	EndReasonConnectionLost = "connection_lost"
+	// EndReasonRevoked: the channel disappeared or the user lost membership.
+	EndReasonRevoked       = "access_revoked"
+	EndReasonEndedRemotely = "ended_remotely"
+)
 
 // participant is the internal state for one user in a voice session.
 type participant struct {
-	UserID        uuid.UUID
+	UserID   uuid.UUID
+	joinedAt time.Time
+	// CallID is chosen by the browser tab that joined. It ties this participant
+	// to that one tab, across WebSocket reconnects, and tells its signalling
+	// apart from anything the same person's other tabs or devices send.
+	CallID string
+	// Account-only metadata. Unlike CallID, the reference can be shown to
+	// another device to let it end or replace this particular call.
+	ref           string
+	sessionID     string
+	device        string
 	Username      string
 	AvatarPath    string
 	PC            *webrtc.PeerConnection
-	Muted         bool
+	Muted         bool // Manual preference, retained while deafened.
 	Deafened      bool
+	Speaking      bool
 	ScreenSharing bool
+	ScreenAudio   bool
 	CameraOn      bool
 	outputTracks  map[uuid.UUID]*webrtc.TrackLocalStaticRTP // keyed by source user ID
 	// Screen share output tracks forwarded to this participant from the sharer
@@ -60,6 +94,16 @@ type participant struct {
 	// nanoseconds), per video stream. See requestKeyframeFrom.
 	lastCameraKeyframeRequest atomic.Int64
 	lastScreenKeyframeRequest atomic.Int64
+	disconnectEpoch           atomic.Uint64
+
+	// Offers are numbered so an answer can be matched to the offer it is for.
+	// pendingOfferID is the offer still waiting for its answer (0 = none). An
+	// offer can be sent twice (see Resume), so the browser can answer it twice,
+	// and the second answer must not be applied to a later offer.
+	offerMu        sync.Mutex
+	offerSeq       uint64
+	pendingOfferID uint64
+	pendingMessage []byte
 }
 
 // VoiceSession manages a single voice channel's WebRTC connections.
@@ -68,17 +112,19 @@ type VoiceSession struct {
 	mu             sync.RWMutex
 	participants   map[uuid.UUID]*participant
 	screenSharerID *uuid.UUID // who is currently screen sharing (nil = nobody)
-	sendToUser     func(userID uuid.UUID, data []byte)
+	sendToCall     SendToCallFunc
+	callConnected  func(uuid.UUID, string) bool
+	callChanged    func(uuid.UUID)
 	onEvent        func(data []byte)
 	onRemove       func(userID uuid.UUID) // called when a participant is removed (ICE failure, etc.)
 }
 
 // NewVoiceSession creates a voice session for the given channel.
-func NewVoiceSession(channelID uuid.UUID, sendToUser func(uuid.UUID, []byte), onEvent func([]byte), onRemove func(uuid.UUID)) *VoiceSession {
+func NewVoiceSession(channelID uuid.UUID, sendToCall SendToCallFunc, onEvent func([]byte), onRemove func(uuid.UUID)) *VoiceSession {
 	return &VoiceSession{
 		ChannelID:    channelID,
 		participants: make(map[uuid.UUID]*participant),
-		sendToUser:   sendToUser,
+		sendToCall:   sendToCall,
 		onEvent:      onEvent,
 		onRemove:     onRemove,
 	}
@@ -172,12 +218,22 @@ func newPeerConnection(me *webrtc.MediaEngine) (*webrtc.PeerConnection, error) {
 // AddParticipant creates a PeerConnection for the user, pre-allocates all 4 recv
 // transceivers (mic, camera, screen video, screen audio), sets up track forwarding,
 // and returns a JoinResult with the SDP offer and transceiver MIDs.
-func (s *VoiceSession) AddParticipant(userID uuid.UUID, username, avatarPath string) (*JoinResult, error) {
+// callID names the browser tab that is joining. If the user is already in this
+// session under another call (another tab or device), that call is ended and
+// its browser is told.
+func (s *VoiceSession) AddParticipant(userID uuid.UUID, callID, username, avatarPath string) (*JoinResult, error) {
+	return s.addParticipant(userID, callID, username, avatarPath, "", "")
+}
+
+func (s *VoiceSession) addParticipant(userID uuid.UUID, callID, username, avatarPath, sessionID, device string) (*JoinResult, error) {
 	s.mu.Lock()
 
 	// If already present, remove first
 	if existing, ok := s.participants[userID]; ok {
 		s.removeParticipantLocked(existing)
+		if existing.CallID != callID {
+			defer s.notifyCallEnded(existing, EndReasonReplaced)
+		}
 	}
 
 	me, err := newMediaEngine()
@@ -193,6 +249,11 @@ func (s *VoiceSession) AddParticipant(userID uuid.UUID, username, avatarPath str
 
 	p := &participant{
 		UserID:            userID,
+		joinedAt:          time.Now(),
+		CallID:            callID,
+		ref:               uuid.NewString(),
+		sessionID:         sessionID,
+		device:            device,
 		Username:          username,
 		AvatarPath:        avatarPath,
 		PC:                pc,
@@ -261,23 +322,16 @@ func (s *VoiceSession) AddParticipant(userID uuid.UUID, username, avatarPath str
 		codec := remote.Codec().MimeType
 		log.Printf("voice: OnTrack fired for user %s, codec=%s, streamID=%s, kind=%s", userID, codec, remote.StreamID(), remote.Kind())
 
-		s.mu.RLock()
-		cp, ok := s.participants[userID]
-		s.mu.RUnlock()
-		if !ok {
-			return
-		}
-
-		switch {
-		case cp.cameraRecvTransceiver != nil && cp.cameraRecvTransceiver.Receiver() == receiver:
-			go s.forwardCameraTrack(userID, remote)
-		case cp.screenVideoRecvTransceiver != nil && cp.screenVideoRecvTransceiver.Receiver() == receiver:
-			go s.forwardScreenTrack(userID, remote)
-		case cp.screenAudioRecvTransceiver != nil && cp.screenAudioRecvTransceiver.Receiver() == receiver:
-			go s.forwardScreenTrack(userID, remote)
-		default:
-			// Default = mic audio (the first recv transceiver)
-			go s.forwardTrack(userID, remote)
+		// Use the negotiated receiver, never the label supplied by a client.
+		switch receiver {
+		case p.audioRecvTransceiver.Receiver():
+			go s.forwardTrack(p, remote, microphone)
+		case p.cameraRecvTransceiver.Receiver():
+			go s.forwardTrack(p, remote, cameraVideo)
+		case p.screenVideoRecvTransceiver.Receiver():
+			go s.forwardTrack(p, remote, screenVideo)
+		case p.screenAudioRecvTransceiver.Receiver():
+			go s.forwardTrack(p, remote, screenAudio)
 		}
 	})
 
@@ -289,18 +343,18 @@ func (s *VoiceSession) AddParticipant(userID uuid.UUID, username, avatarPath str
 		data, err := json.Marshal(map[string]interface{}{
 			"type":       "voice_ice_candidate",
 			"channel_id": s.ChannelID.String(),
+			"call_id":    callID,
 			"candidate":  c.ToJSON(),
 		})
 		if err != nil {
 			log.Printf("voice: marshal ICE candidate error: %v", err)
 			return
 		}
-		s.sendToUser(userID, data)
+		s.sendToCall(userID, callID, data)
 	})
 
-	// Connection state: only evict on failed/closed.
-	// Disconnected is transient (ICE consent checks, brief network blips) and
-	// recovers on its own — the sweeper catches truly dead connections.
+	// Pion reports a disconnected peer well before its terminal failure.
+	// Distinguish a temporary media interruption from a vanished tab.
 	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
 		log.Printf("voice: user %s PC state → %s (trigger: OnConnectionStateChange)", userID, state)
 		switch state {
@@ -310,17 +364,15 @@ func (s *VoiceSession) AddParticipant(userID uuid.UUID, username, avatarPath str
 				log.Printf("voice: user %s now connected, running deferred renegotiate", userID)
 				go s.renegotiate(userID, p, uuid.Nil)
 			}
-		case webrtc.PeerConnectionStateFailed:
-			log.Printf("voice: user %s PC FAILED, removing participant", userID)
-			s.RemoveParticipant(userID)
-			if s.onRemove != nil {
-				s.onRemove(userID)
+		case webrtc.PeerConnectionStateDisconnected:
+			if s.callConnected != nil {
+				epoch := p.disconnectEpoch.Add(1)
+				go s.watchDisconnected(p, func() bool {
+					return p.disconnectEpoch.Load() == epoch && pc.ConnectionState() == webrtc.PeerConnectionStateDisconnected
+				})
 			}
-		case webrtc.PeerConnectionStateClosed:
-			log.Printf("voice: user %s PC CLOSED (already cleaned up)", userID)
-			if s.onRemove != nil {
-				s.onRemove(userID)
-			}
+		case webrtc.PeerConnectionStateFailed, webrtc.PeerConnectionStateClosed:
+			s.removeLostPeer(p, nil)
 		}
 	})
 
@@ -341,12 +393,17 @@ func (s *VoiceSession) AddParticipant(userID uuid.UUID, username, avatarPath str
 	// to remove the output tracks that were added to their PCs.
 	cleanupOnFailure := func() {
 		s.mu.Lock()
+		if s.participants[userID] != p {
+			s.mu.Unlock()
+			return
+		}
 		s.removeParticipantLocked(p)
 		remaining := make(map[uuid.UUID]*participant, len(s.participants))
 		for id, op := range s.participants {
 			remaining[id] = op
 		}
 		s.mu.Unlock()
+		s.notifyCallChanged(userID)
 		for id, op := range remaining {
 			s.renegotiate(id, op, uuid.Nil)
 		}
@@ -385,6 +442,12 @@ func (s *VoiceSession) AddParticipant(userID uuid.UUID, username, avatarPath str
 		"screen_audio": screenAudioRecvTr.Mid(),
 	}
 
+	message, offerID, err := s.prepareOffer(p, sdp, mids)
+	if err != nil {
+		cleanupOnFailure()
+		return nil, err
+	}
+
 	// Renegotiate existing participants so they get the new output tracks.
 	// This is where output tracks for the new user get added to existing PCs
 	// (inside renegotiate, once their signaling state is stable).
@@ -402,7 +465,91 @@ func (s *VoiceSession) AddParticipant(userID uuid.UUID, username, avatarPath str
 		}
 	}()
 
-	return &JoinResult{SDP: sdp, TransceiverMIDs: mids}, nil
+	return &JoinResult{SDP: sdp, TransceiverMIDs: mids, OfferID: offerID, Message: message}, nil
+}
+
+// Retain the exact offer sent, so a concurrent answer or new offer cannot
+// pair a stale offer ID with a different SDP on resume.
+func (s *VoiceSession) prepareOffer(p *participant, sdp json.RawMessage, mids map[string]string) ([]byte, uint64, error) {
+	p.offerMu.Lock()
+	defer p.offerMu.Unlock()
+	p.offerSeq++
+	offerID := p.offerSeq
+	out := map[string]interface{}{
+		"type":       "voice_offer",
+		"channel_id": s.ChannelID.String(),
+		"call_id":    p.CallID,
+		"offer_id":   offerID,
+		"sdp":        sdp,
+	}
+	if mids != nil {
+		out["transceiver_mids"] = mids
+	}
+	message, err := json.Marshal(out)
+	if err == nil {
+		p.pendingOfferID = offerID
+		p.pendingMessage = message
+	}
+	return message, offerID, err
+}
+
+// Account subscribers also need removals that have no client request, such
+// as a stale sweep, an ICE failure, or deleting a channel while disconnected.
+func (s *VoiceSession) notifyCallChanged(userID uuid.UUID) {
+	if s.callChanged != nil {
+		s.callChanged(userID)
+	}
+}
+
+// notifyCallEnded tells the browser that holds a call that the server has
+// ended it, so the tab can drop its side instead of showing a dead call.
+func (s *VoiceSession) notifyCallEnded(p *participant, reason string) {
+	data, err := json.Marshal(map[string]interface{}{
+		"type":       "voice_ended",
+		"channel_id": s.ChannelID.String(),
+		"call_id":    p.CallID,
+		"reason":     reason,
+	})
+	if err != nil {
+		return
+	}
+	s.sendToCall(p.UserID, p.CallID, data)
+}
+
+// participantForCall returns the user's participant if it belongs to callID.
+// Signalling from any other tab or device of the same person finds nothing.
+func (s *VoiceSession) participantForCall(userID uuid.UUID, callID string) *participant {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	p, ok := s.participants[userID]
+	if !ok || p.CallID != callID {
+		return nil
+	}
+	return p
+}
+
+// InCall reports whether the user is in this session under callID.
+func (s *VoiceSession) InCall(userID uuid.UUID, callID string) bool {
+	return s.participantForCall(userID, callID) != nil
+}
+
+// Resume is called when the browser that holds a call comes back on a new
+// WebSocket. It reports whether the call still exists. An offer that is still
+// waiting for its answer is sent again: it, or its answer, may have been lost
+// with the old connection, and until it is answered this participant cannot
+// be given anyone who joins later.
+func (s *VoiceSession) Resume(userID uuid.UUID, callID string) bool {
+	p := s.participantForCall(userID, callID)
+	if p == nil {
+		return false
+	}
+	p.offerMu.Lock()
+	message := p.pendingMessage
+	p.offerMu.Unlock()
+	if message != nil {
+		s.sendToCall(userID, callID, message)
+	}
+	return true
 }
 
 // addOutputTracksForUser creates 4 sendonly output tracks (audio, camera, screen video,
@@ -495,65 +642,89 @@ func (s *VoiceSession) addOutputTracksForUser(viewer *participant, sourceID uuid
 	return nil
 }
 
-// forwardTrack reads RTP packets from a remote track and writes them to all
-// other participants' output tracks for this source user.
-func (s *VoiceSession) forwardTrack(sourceUserID uuid.UUID, remote *webrtc.TrackRemote) {
-	buf := make([]byte, 1500)
-	packets := 0
+type mediaSource string
 
-	// Grab a reference to the participant's PC so we can check its state
-	s.mu.RLock()
-	p, ok := s.participants[sourceUserID]
-	s.mu.RUnlock()
-	if !ok {
-		return
+const (
+	microphone  mediaSource = "microphone"
+	cameraVideo mediaSource = "camera"
+	screenVideo mediaSource = "screen-video"
+	screenAudio mediaSource = "screen-audio"
+)
+
+// Keep reading preallocated tracks during mute, denial or a pause. A later
+// replaceTrack can reuse the same receiver without another OnTrack callback.
+func (s *VoiceSession) forwardTrack(p *participant, remote *webrtc.TrackRemote, source mediaSource) {
+	size := 1500
+	if source == cameraVideo || source == screenVideo {
+		size = 4096
+		requestKeyframe(p.PC, remote)
 	}
-	srcPC := p.PC
-
+	buf := make([]byte, size)
 	for {
-		// Exit if the PeerConnection is no longer connected
-		state := srcPC.ConnectionState()
-		if state == webrtc.PeerConnectionStateFailed ||
-			state == webrtc.PeerConnectionStateClosed {
-			log.Printf("voice: forwardTrack exiting for user %s, PC state=%s, packets=%d", sourceUserID, state, packets)
-			return
-		}
-
 		n, _, err := remote.Read(buf)
 		if err != nil {
-			log.Printf("voice: forwardTrack ended for user %s after %d packets: %v", sourceUserID, packets, err)
+			log.Printf("voice: %s track ended for user %s: %v", source, p.UserID, err)
 			return
 		}
-		packets++
-		if packets == 1 || packets%500 == 0 {
-			log.Printf("voice: forwarding RTP from %s, packet #%d, size=%d bytes", sourceUserID, packets, n)
+		if !s.forwardPacket(p, source, buf[:n]) {
+			return
 		}
+	}
+}
 
-		s.mu.RLock()
-		for otherID, other := range s.participants {
-			if otherID == sourceUserID {
-				continue
-			}
+// Authorize each packet while holding the same lock as stop, deafen and
+// takeover. Return false only when this receiver no longer belongs to a call.
+func (s *VoiceSession) forwardPacket(p *participant, source mediaSource, packet []byte) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.participants[p.UserID] != p {
+		return false
+	}
+	switch source {
+	case microphone:
+		if p.micMuted() {
+			return true
+		}
+	case screenVideo, screenAudio:
+		if !s.ownsScreen(p) || (source == screenAudio && !p.ScreenAudio) {
+			return true
+		}
+	}
+	for id, other := range s.participants {
+		if id == p.UserID {
+			continue
+		}
+		var track *webrtc.TrackLocalStaticRTP
+		switch source {
+		case microphone:
 			if other.Deafened {
 				continue
 			}
-			if track, ok := other.outputTracks[sourceUserID]; ok {
-				if _, writeErr := track.Write(buf[:n]); writeErr != nil {
-					log.Printf("voice: write to output track error: %v", writeErr)
-				}
+			track = other.outputTracks[p.UserID]
+		case cameraVideo:
+			track = other.cameraVideoTracks[p.UserID]
+		case screenVideo:
+			track = other.screenVideoTracks[p.UserID]
+		case screenAudio:
+			track = other.screenAudioTracks[p.UserID]
+		}
+		if track != nil {
+			if _, err := track.Write(packet); err != nil {
+				log.Printf("voice: write %s track error: %v", source, err)
 			}
 		}
-		s.mu.RUnlock()
 	}
+	return true
 }
 
 // HandleAnswer sets the remote SDP answer on a participant's PeerConnection.
 // If a renegotiation was deferred while this answer was pending, it retries.
-func (s *VoiceSession) HandleAnswer(userID uuid.UUID, sdpRaw json.RawMessage) error {
-	s.mu.RLock()
-	p, ok := s.participants[userID]
-	s.mu.RUnlock()
-	if !ok {
+// offerID names the offer being answered. An answer to anything but the offer
+// that is waiting is dropped: it is a repeat, or it is for an offer that has
+// since been replaced. Only legacy pages omit both call and offer IDs.
+func (s *VoiceSession) HandleAnswer(userID uuid.UUID, callID string, offerID uint64, sdpRaw json.RawMessage) error {
+	p := s.participantForCall(userID, callID)
+	if p == nil {
 		return nil
 	}
 
@@ -562,10 +733,22 @@ func (s *VoiceSession) HandleAnswer(userID uuid.UUID, sdpRaw json.RawMessage) er
 		log.Printf("voice: HandleAnswer unmarshal error for %s: %v", userID, err)
 		return err
 	}
-	log.Printf("voice: HandleAnswer for %s, SDP type=%s, len=%d", userID, answer.Type, len(answer.SDP))
+	log.Printf("voice: HandleAnswer for %s, offer=%d, SDP type=%s, len=%d", userID, offerID, answer.Type, len(answer.SDP))
+
+	p.offerMu.Lock()
+	if p.pendingOfferID == 0 || (offerID != p.pendingOfferID && !(callID == "" && offerID == 0)) {
+		pending := p.pendingOfferID
+		p.offerMu.Unlock()
+		log.Printf("voice: ignoring answer from %s to offer %d (waiting for %d)", userID, offerID, pending)
+		return nil
+	}
 	if err := p.PC.SetRemoteDescription(answer); err != nil {
+		p.offerMu.Unlock()
 		return err
 	}
+	p.pendingOfferID = 0
+	p.pendingMessage = nil
+	p.offerMu.Unlock()
 
 	// If renegotiation was deferred, retry now that signaling is stable.
 	if p.needsRenegotiation.CompareAndSwap(true, false) {
@@ -575,11 +758,9 @@ func (s *VoiceSession) HandleAnswer(userID uuid.UUID, sdpRaw json.RawMessage) er
 }
 
 // HandleICE adds an ICE candidate to a participant's PeerConnection.
-func (s *VoiceSession) HandleICE(userID uuid.UUID, candidateRaw json.RawMessage) error {
-	s.mu.RLock()
-	p, ok := s.participants[userID]
-	s.mu.RUnlock()
-	if !ok {
+func (s *VoiceSession) HandleICE(userID uuid.UUID, callID string, candidateRaw json.RawMessage) error {
+	p := s.participantForCall(userID, callID)
+	if p == nil {
 		return nil
 	}
 
@@ -590,17 +771,87 @@ func (s *VoiceSession) HandleICE(userID uuid.UUID, candidateRaw json.RawMessage)
 	return p.PC.AddICECandidate(candidate)
 }
 
-// RemoveParticipant removes a user from the voice session.
+// Wait for a short reconnect window after ICE detects a media outage. Keep
+// watching only while the peer is disconnected. Pion handles terminal failure.
+const disconnectGrace = 2 * time.Second
+
+func (s *VoiceSession) watchDisconnected(p *participant, stillDisconnected func() bool) {
+	for {
+		time.Sleep(disconnectGrace)
+		if !stillDisconnected() {
+			return
+		}
+		// Never call into the hub under a session lock.
+		if !s.callConnected(p.UserID, p.CallID) {
+			s.removeLostPeer(p, stillDisconnected)
+			return
+		}
+	}
+}
+
+func (s *VoiceSession) removeLostPeer(p *participant, stillDisconnected func() bool) {
+	// A replacement call may already occupy this user's slot, or the media
+	// connection may have recovered while we were checking its socket.
+	removed := s.removeWhere(p.UserID, func(current *participant) bool {
+		return current == p && (stillDisconnected == nil || stillDisconnected())
+	}, EndReasonConnectionLost)
+	if removed && s.onRemove != nil {
+		s.onRemove(p.UserID)
+	}
+}
+
+// RemoveParticipant removes a user from the voice session, whichever tab or
+// device their call is on, without telling that browser.
 func (s *VoiceSession) RemoveParticipant(userID uuid.UUID) {
+	s.removeWhere(userID, nil, "")
+}
+
+// RemoveCall removes the user only if they are here under callID: a browser
+// leaving its own call. A "leave" from another tab or device of the same
+// person is for a call that tab no longer has, and must not end this one.
+// Reports whether anyone was removed.
+func (s *VoiceSession) RemoveCall(userID uuid.UUID, callID string) bool {
+	return s.removeWhere(userID, func(p *participant) bool { return p.CallID == callID }, "")
+}
+
+// ReplaceCall makes room for the user joining a call as newCallID: a call
+// they have here under any other ID is ended and its browser is told. A
+// participant that already has newCallID is removed quietly, because that is
+// the same tab joining again and it must not be told its new call is over.
+// Reports whether anyone was removed.
+func (s *VoiceSession) ReplaceCall(userID uuid.UUID, newCallID string) bool {
+	if s.removeWhere(userID, func(p *participant) bool { return p.CallID != newCallID }, EndReasonReplaced) {
+		return true
+	}
+	return s.removeWhere(userID, nil, "")
+}
+
+// Drop a deleted channel in one step. No participants remain to renegotiate
+// with, and no more RTP may be forwarded between the peers.
+func (s *VoiceSession) revokeAll() {
+	s.mu.Lock()
+	removed := s.participants
+	s.participants = make(map[uuid.UUID]*participant)
+	s.screenSharerID = nil
+	s.mu.Unlock()
+	for _, p := range removed {
+		s.notifyCallChanged(p.UserID)
+		s.notifyCallEnded(p, EndReasonRevoked)
+		p.PC.Close()
+	}
+}
+
+// removeWhere removes the user's participant if match accepts it (nil accepts
+// any). With a reason, the browser holding that call is told it has ended.
+func (s *VoiceSession) removeWhere(userID uuid.UUID, match func(*participant) bool, reason string) bool {
 	s.mu.Lock()
 
 	p, ok := s.participants[userID]
-	if !ok {
+	if !ok || (match != nil && !match(p)) {
 		s.mu.Unlock()
-		log.Printf("voice: RemoveParticipant called for %s but not found in session", userID)
-		return
+		return false
 	}
-	log.Printf("voice: RemoveParticipant for %s (%s)", userID, p.Username)
+	log.Printf("voice: removing %s (%s), reason=%q", userID, p.Username, reason)
 	s.removeParticipantLocked(p)
 
 	// Collect remaining participants for renegotiation
@@ -610,10 +861,16 @@ func (s *VoiceSession) RemoveParticipant(userID uuid.UUID) {
 	}
 	s.mu.Unlock()
 
-	// Renegotiate remaining participants outside the lock
-	for id, other := range remaining {
-		s.renegotiate(id, other, uuid.Nil)
+	s.notifyCallChanged(userID)
+	if reason != "" {
+		s.notifyCallEnded(p, reason)
 	}
+
+	// Publish the leave without waiting for the remaining peers to gather ICE.
+	for id, other := range remaining {
+		go s.renegotiate(id, other, uuid.Nil)
+	}
+	return true
 }
 
 // removeParticipantLocked closes a participant's PC and cleans up. Caller holds s.mu.
@@ -660,9 +917,10 @@ func (s *VoiceSession) renegotiate(userID uuid.UUID, p *participant, newUserID u
 	p.renego.Lock()
 	defer p.renego.Unlock()
 
-	// Defer if signaling isn't stable (pending offer/answer exchange)
+	// Arm the retry before checking either state. An answer or the ICE
+	// connected callback may arrive between that check and returning.
+	p.needsRenegotiation.Store(true)
 	if p.PC.SignalingState() != webrtc.SignalingStateStable {
-		p.needsRenegotiation.Store(true)
 		log.Printf("voice: deferring renegotiate for %s, signaling state=%s", userID, p.PC.SignalingState())
 		return
 	}
@@ -671,11 +929,11 @@ func (s *VoiceSession) renegotiate(userID uuid.UUID, p *participant, newUserID u
 	// and kill the in-progress connection attempt.
 	pcState := p.PC.ConnectionState()
 	if pcState != webrtc.PeerConnectionStateConnected {
-		p.needsRenegotiation.Store(true)
 		log.Printf("voice: deferring renegotiate for %s, PC state=%s (waiting for connected)", userID, pcState)
 		return
 	}
 
+	p.needsRenegotiation.Store(false)
 	log.Printf("voice: renegotiate START for %s, PC state=%s, signaling=%s, newUser=%s", userID, p.PC.ConnectionState(), p.PC.SignalingState(), newUserID)
 
 	// Add output tracks on this participant's PC for everyone it is missing
@@ -738,33 +996,60 @@ func (s *VoiceSession) renegotiate(userID uuid.UUID, p *participant, newUserID u
 		return
 	}
 
-	data, err := json.Marshal(map[string]interface{}{
-		"type":       "voice_offer",
-		"channel_id": s.ChannelID.String(),
-		"sdp":        json.RawMessage(sdp),
-	})
+	data, _, err := s.prepareOffer(p, sdp, nil)
 	if err != nil {
 		return
 	}
-	s.sendToUser(userID, data)
+	s.sendToCall(userID, p.CallID, data)
 }
 
 // SetMuted sets the muted state for a participant.
-func (s *VoiceSession) SetMuted(userID uuid.UUID, muted bool) {
+// Like every change a browser asks for, it applies only to the call that
+// browser holds (callID), and reports whether it did.
+func (s *VoiceSession) SetMuted(userID uuid.UUID, callID string, muted bool) bool {
 	s.mu.Lock()
-	if p, ok := s.participants[userID]; ok {
-		p.Muted = muted
+	defer s.mu.Unlock()
+	p, ok := s.participants[userID]
+	if !ok || p.CallID != callID {
+		return false
 	}
-	s.mu.Unlock()
+	p.Muted = muted
+	if muted {
+		p.Speaking = false
+	}
+	return true
+}
+
+func (s *VoiceSession) SetSpeaking(userID uuid.UUID, callID string, speaking bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.participants[userID]
+	if p == nil || p.CallID != callID || (speaking && p.micMuted()) {
+		return false
+	}
+	p.Speaking = speaking
+	return true
 }
 
 // SetDeafened sets the deafened state for a participant.
-func (s *VoiceSession) SetDeafened(userID uuid.UUID, deafened bool) {
+func (s *VoiceSession) SetDeafened(userID uuid.UUID, callID string, deafened bool) bool {
 	s.mu.Lock()
-	if p, ok := s.participants[userID]; ok {
-		p.Deafened = deafened
+	defer s.mu.Unlock()
+	p, ok := s.participants[userID]
+	if !ok || p.CallID != callID {
+		return false
 	}
-	s.mu.Unlock()
+	p.Deafened = deafened
+	if deafened {
+		p.Speaking = false
+	}
+	return true
+}
+
+// Deafen mutes both sides of voice chat without changing the manual mute or
+// affecting sound from a shared screen. The caller holds the session lock.
+func (p *participant) micMuted() bool {
+	return p.Muted || p.Deafened
 }
 
 // Participants returns the current participant states.
@@ -778,12 +1063,21 @@ func (s *VoiceSession) Participants() []ParticipantState {
 			UserID:        p.UserID,
 			Username:      p.Username,
 			AvatarPath:    p.AvatarPath,
-			Muted:         p.Muted,
+			Muted:         p.micMuted(),
 			Deafened:      p.Deafened,
+			Speaking:      p.Speaking,
 			ScreenSharing: p.ScreenSharing,
+			ScreenAudio:   p.ScreenAudio,
 			CameraOn:      p.CameraOn,
 		})
 	}
+	// Keep rows in place as users mute, share or switch cameras.
+	sort.Slice(states, func(i, j int) bool {
+		if states[i].Username == states[j].Username {
+			return states[i].UserID.String() < states[j].UserID.String()
+		}
+		return states[i].Username < states[j].Username
+	})
 	return states
 }
 
@@ -804,44 +1098,70 @@ func (s *VoiceSession) ScreenSharerID() *uuid.UUID {
 // StartScreenShare marks a user as screen sharing. Transceivers are pre-allocated,
 // so no renegotiation is needed — the client just calls replaceTrack.
 // Returns true if successful, false if someone else is already sharing.
-func (s *VoiceSession) StartScreenShare(userID uuid.UUID) bool {
+func (s *VoiceSession) StartScreenShare(userID uuid.UUID, callID string, hasAudio bool) bool {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.screenSharerID != nil && *s.screenSharerID != userID {
-		return false
-	}
-	p, ok := s.participants[userID]
-	if !ok {
+	p := s.participants[userID]
+	if p == nil || p.CallID != callID || (s.screenSharerID != nil && *s.screenSharerID != userID) {
+		s.mu.Unlock()
 		return false
 	}
 	id := userID
 	s.screenSharerID = &id
 	p.ScreenSharing = true
+	p.ScreenAudio = hasAudio
+	s.mu.Unlock()
+
+	// replaceTrack can deliver the first keyframe before permission is granted.
+	// Ask for another one on start and when resuming an existing transceiver.
+	if tr := p.screenVideoRecvTransceiver; tr != nil {
+		if receiver := tr.Receiver(); receiver != nil {
+			if track := receiver.Track(); track != nil {
+				requestKeyframe(p.PC, track)
+			}
+		}
+	}
+	return true
+}
+
+// Caller holds the session lock and verifies p is the current participant.
+func (s *VoiceSession) ownsScreen(p *participant) bool {
+	return p.ScreenSharing && s.screenSharerID != nil && *s.screenSharerID == p.UserID
+}
+
+func (s *VoiceSession) SetScreenAudio(userID uuid.UUID, callID string, hasAudio bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.participants[userID]
+	if p == nil || p.CallID != callID || !s.ownsScreen(p) {
+		return false
+	}
+	p.ScreenAudio = hasAudio
 	return true
 }
 
 // StopScreenShare stops screen sharing for a user. No renegotiation needed.
-func (s *VoiceSession) StopScreenShare(userID uuid.UUID) {
+// Reports whether a share was stopped.
+func (s *VoiceSession) StopScreenShare(userID uuid.UUID, callID string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.screenSharerID == nil || *s.screenSharerID != userID {
-		return
+	p := s.participants[userID]
+	if p == nil || p.CallID != callID || !s.ownsScreen(p) {
+		return false
 	}
-	p, ok := s.participants[userID]
-	if ok {
-		p.ScreenSharing = false
-	}
+	p.ScreenSharing = false
+	p.ScreenAudio = false
 	s.screenSharerID = nil
+	return true
 }
 
 // StartCamera marks a user as camera-on. Transceivers are pre-allocated,
 // so no renegotiation is needed — the client just calls replaceTrack.
-func (s *VoiceSession) StartCamera(userID uuid.UUID) {
+func (s *VoiceSession) StartCamera(userID uuid.UUID, callID string) bool {
 	s.mu.Lock()
 	p, ok := s.participants[userID]
-	if !ok {
+	if !ok || p.CallID != callID {
 		s.mu.Unlock()
-		return
+		return false
 	}
 	p.CameraOn = true
 	// Send PLI for keyframe when camera resumes
@@ -853,18 +1173,19 @@ func (s *VoiceSession) StartCamera(userID uuid.UUID) {
 		}
 	}
 	s.mu.Unlock()
+	return true
 }
 
 // StopCamera stops camera for a user. No renegotiation needed.
-func (s *VoiceSession) StopCamera(userID uuid.UUID) {
+func (s *VoiceSession) StopCamera(userID uuid.UUID, callID string) bool {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	p, ok := s.participants[userID]
-	if !ok {
-		s.mu.Unlock()
-		return
+	if !ok || p.CallID != callID {
+		return false
 	}
 	p.CameraOn = false
-	s.mu.Unlock()
+	return true
 }
 
 // requestKeyframe sends an RTCP PLI to the sender so the encoder generates a keyframe.
@@ -937,122 +1258,4 @@ func (s *VoiceSession) requestKeyframeFrom(sourceID uuid.UUID, screen bool) {
 		return
 	}
 	requestKeyframe(src.PC, track)
-}
-
-// forwardCameraTrack reads RTP from a camera video remote track and writes
-// to all other participants' camera output tracks.
-func (s *VoiceSession) forwardCameraTrack(sourceUserID uuid.UUID, remote *webrtc.TrackRemote) {
-	buf := make([]byte, 4096) // VP8 keyframes can exceed standard MTU
-	packets := 0
-
-	s.mu.RLock()
-	p, ok := s.participants[sourceUserID]
-	s.mu.RUnlock()
-	if !ok {
-		return
-	}
-	srcPC := p.PC
-
-	// Request an immediate keyframe so viewers can start decoding
-	requestKeyframe(srcPC, remote)
-
-	for {
-		state := srcPC.ConnectionState()
-		if state == webrtc.PeerConnectionStateFailed ||
-			state == webrtc.PeerConnectionStateClosed {
-			log.Printf("voice: camera forwardTrack exiting for user %s, PC state=%s, packets=%d", sourceUserID, state, packets)
-			return
-		}
-
-		n, _, err := remote.Read(buf)
-		if err != nil {
-			log.Printf("voice: camera forwardTrack ended for user %s after %d packets: %v", sourceUserID, packets, err)
-			return
-		}
-		packets++
-		if packets == 1 || packets%500 == 0 {
-			log.Printf("voice: forwarding camera RTP from %s, packet #%d, size=%d bytes", sourceUserID, packets, n)
-		}
-
-		s.mu.RLock()
-		for otherID, other := range s.participants {
-			if otherID == sourceUserID {
-				continue
-			}
-			if track := other.cameraVideoTracks[sourceUserID]; track != nil {
-				if _, writeErr := track.Write(buf[:n]); writeErr != nil {
-					log.Printf("voice: write camera track error: %v", writeErr)
-				}
-			}
-		}
-		s.mu.RUnlock()
-	}
-}
-
-// forwardScreenTrack reads RTP from a screen share remote track and writes
-// to all other participants' screen output tracks.
-func (s *VoiceSession) forwardScreenTrack(sourceUserID uuid.UUID, remote *webrtc.TrackRemote) {
-	isVideo := remote.Kind() == webrtc.RTPCodecTypeVideo
-	label := "screen-audio"
-	if isVideo {
-		label = "screen-video"
-	}
-
-	bufSize := 1500
-	if isVideo {
-		bufSize = 4096 // VP8 keyframes can exceed standard MTU
-	}
-	buf := make([]byte, bufSize)
-	packets := 0
-
-	s.mu.RLock()
-	p, ok := s.participants[sourceUserID]
-	s.mu.RUnlock()
-	if !ok {
-		return
-	}
-	srcPC := p.PC
-
-	// Request an immediate keyframe for video so viewers can start decoding
-	if isVideo {
-		requestKeyframe(srcPC, remote)
-	}
-
-	for {
-		state := srcPC.ConnectionState()
-		if state == webrtc.PeerConnectionStateFailed ||
-			state == webrtc.PeerConnectionStateClosed {
-			log.Printf("voice: %s forwardTrack exiting for user %s, PC state=%s, packets=%d", label, sourceUserID, state, packets)
-			return
-		}
-
-		n, _, err := remote.Read(buf)
-		if err != nil {
-			log.Printf("voice: %s forwardTrack ended for user %s after %d packets: %v", label, sourceUserID, packets, err)
-			return
-		}
-		packets++
-		if packets == 1 || packets%500 == 0 {
-			log.Printf("voice: forwarding %s RTP from %s, packet #%d, size=%d bytes", label, sourceUserID, packets, n)
-		}
-
-		s.mu.RLock()
-		for otherID, other := range s.participants {
-			if otherID == sourceUserID {
-				continue
-			}
-			var track *webrtc.TrackLocalStaticRTP
-			if isVideo {
-				track = other.screenVideoTracks[sourceUserID]
-			} else {
-				track = other.screenAudioTracks[sourceUserID]
-			}
-			if track != nil {
-				if _, writeErr := track.Write(buf[:n]); writeErr != nil {
-					log.Printf("voice: write %s track error: %v", label, writeErr)
-				}
-			}
-		}
-		s.mu.RUnlock()
-	}
 }

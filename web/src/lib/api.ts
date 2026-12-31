@@ -1,6 +1,6 @@
 import type { Server, Channel, Message, ServerMember, User, DMChannelView } from './types';
 
-class ApiError extends Error {
+export class ApiError extends Error {
 	constructor(
 		public status: number,
 		message: string
@@ -11,6 +11,7 @@ class ApiError extends Error {
 
 async function apiFetch<T>(path: string, options?: RequestInit): Promise<T> {
 	const res = await fetch(`/api${path}`, {
+		signal: (!options?.method || options.method === 'GET') ? AbortSignal.timeout(12_000) : undefined,
 		...options,
 		headers: {
 			'Content-Type': 'application/json',
@@ -40,7 +41,7 @@ export interface TailscaleStatus {
 }
 
 export async function fetchTailscaleStatus(): Promise<TailscaleStatus> {
-	const res = await fetch('/api/tailscale/status');
+	const res = await fetch('/api/tailscale/status', { signal: AbortSignal.timeout(3800) });
 	if (!res.ok) {
 		throw new Error(`Tailscale status check failed: ${res.status}`);
 	}

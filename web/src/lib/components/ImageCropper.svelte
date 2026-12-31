@@ -127,8 +127,10 @@
 
 	function handlePointerMove(e: PointerEvent) {
 		if (!dragging) return;
-		const dx = e.clientX - dragStartX;
-		const dy = e.clientY - dragStartY;
+		// The canvas is shown smaller than its 360 pixels on a phone.
+		const scale = canvas.width / canvas.getBoundingClientRect().width;
+		const dx = (e.clientX - dragStartX) * scale;
+		const dy = (e.clientY - dragStartY) * scale;
 		[offsetX, offsetY] = clampOffset(dragOffsetX + dx, dragOffsetY + dy, zoom);
 	}
 
@@ -293,8 +295,9 @@
 
 	.cropper-canvas-wrap {
 		position: relative;
-		width: 360px;
-		height: 360px;
+		width: min(100%, 360px);
+		width: min(100%, clamp(120px, 100dvh - 220px, 360px));
+		aspect-ratio: 1;
 		margin: 0 auto 16px;
 		border-radius: 6px;
 		overflow: hidden;
@@ -305,8 +308,8 @@
 	.cropper-canvas {
 		display: block;
 		cursor: grab;
-		width: 360px;
-		height: 360px;
+		width: 100%;
+		height: 100%;
 	}
 
 	.cropper-canvas.dragging {
